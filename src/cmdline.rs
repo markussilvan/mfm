@@ -1,4 +1,6 @@
-//! A single-line text editor for command mode.
+//! A single-line text editor for command mode and dialog input fields.
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Text plus a cursor position (counted in chars, `0..=len`).
 #[derive(Debug, Default)]
@@ -76,6 +78,29 @@ impl CmdLine {
     /// Delete everything before the cursor (Ctrl-U).
     pub fn delete_to_start(&mut self) {
         self.drain_to_cursor(0);
+    }
+
+    /// Apply a line-editing key. Returns false if the key is not an editing
+    /// key (Enter, Esc, Tab, … are left to the caller).
+    pub fn edit(&mut self, key: &KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('u') if ctrl => self.delete_to_start(),
+            KeyCode::Char('w') if ctrl => self.delete_word(),
+            KeyCode::Char('a') if ctrl => self.home(),
+            KeyCode::Char('e') if ctrl => self.end(),
+            KeyCode::Char(c) if !ctrl => self.insert(c),
+            KeyCode::Backspace => {
+                self.backspace();
+            }
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left => self.left(),
+            KeyCode::Right => self.right(),
+            KeyCode::Home => self.home(),
+            KeyCode::End => self.end(),
+            _ => return false,
+        }
+        true
     }
 
     pub fn left(&mut self) {

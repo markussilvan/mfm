@@ -1,8 +1,10 @@
 mod app;
 mod cmdline;
+mod dialog;
 mod entry;
 mod ops;
 mod panel;
+mod rename;
 mod ui;
 
 use std::path::PathBuf;

@@ -24,6 +24,7 @@ Both panels start in the current directory unless directories are given.
 | `Space`                     | Mark / unmark entry, move down  |
 | `Delete`                    | Same as `:rm`                   |
 | `m`                         | Rename: opens `:mv `            |
+| `M`                         | Rename many (dialog)            |
 | `.`                         | Toggle hidden files             |
 | `r`                         | Refresh                         |
 | `:`                         | Command mode                    |
@@ -36,9 +37,41 @@ Both panels start in the current directory unless directories are given.
 | `:cd [path]`   | Change the active panel's directory (`~` and relative paths ok) |
 | `:mkdir <name>` | Create a directory in the active panel's directory          |
 | `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub` |
+| `:mmv [MATCH [TEMPLATE]]` | Open the rename-many dialog, prefilled (alias `:rename-many`) |
 | `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories ask for confirmation (`y`/`n`) |
 | `:q`, `:quit`  | Quit                                                          |
 
 In command mode `←`/`→`, `Home`/`End` (`Ctrl-A`/`Ctrl-E`) move the cursor,
 `Ctrl-W` deletes a word, `Ctrl-U` deletes to the start of the line, `Esc`
 cancels, and `Backspace` on an empty line returns to normal mode.
+
+### Renaming many entries
+
+`M` (or `:mmv`) opens a dialog that renames the marked entries, or every entry
+in the active panel if none are marked. It has three fields (`Tab`/`Shift-Tab`
+to switch, `↑`/`↓`/`PgUp`/`PgDn` to scroll the preview):
+
+- **Match** – a glob that selects which of those entries to rename: `*`, `?`,
+  `[abc]`, `[a-z]`, `[!x]`. Defaults to `*`.
+- **Rename to** – a template for the new name:
+
+  | Token | Meaning |
+  |-------|---------|
+  | `{name}` | name without the last extension (`a.tar.gz` → `a.tar`) |
+  | `{ext}` | extension without the dot |
+  | `{file}` | the whole original name |
+  | `{n}` | counter, e.g. `1`, `2`, … `10` |
+  | `{n:3}` | counter zero-padded to 3 digits: `001` |
+  | `{n:0}` | counter padded to the width of the largest number |
+  | `{1}`, `{2}`, … | text matched by the 1st, 2nd, … `*` or `?` in Match |
+  | `{{`, `}}` | literal braces |
+
+- **Start at** – first counter value (default 1).
+
+Entries are numbered in natural order (`img2` before `img10`). The preview
+shows every old → new name; `Enter` renames only when there are no problems
+(empty or invalid names, duplicates, or names that already exist). Swaps such as
+`a_b` ↔ `b_a` work, and if a rename fails part-way the completed ones are undone.
+
+Example: `:mmv image*.jpg photo_{n:3}.{ext}` turns `image1.jpg`, `image2.jpg`,
+`image10.jpg` into `photo_001.jpg`, `photo_002.jpg`, `photo_003.jpg`.

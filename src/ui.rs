@@ -8,9 +8,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 
 use crate::app::{App, Message, Mode, home_dir};
+use crate::dialog::{Dialog, FIELD_LABELS, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
-use crate::ops::DeleteKind;
+use crate::ops::{DeleteKind, DeleteTarget};
 use crate::panel::Panel;
+use crate::rename::Status;
 
 const ACCENT: Color = Color::Cyan;
 const MARK: Color = Color::Yellow;
@@ -27,15 +29,27 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_panel(frame, panel, area, i == active);
     }
     render_status(frame, app, status_area);
-    if app.mode == Mode::Confirm {
-        render_delete_dialog(frame, app, panels_area);
+    match &mut app.dialog {
+        Some(Dialog::ConfirmDelete(targets)) => render_confirm_delete(frame, targets, panels_area),
+        Some(Dialog::RenameMany(d)) => render_rename_many(frame, d, panels_area),
+        None => {}
     }
 }
 
+/// A `width` × `height` rectangle centered in `area`.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let [popup] = Layout::horizontal([Constraint::Length(width.min(area.width))])
+        .flex(Flex::Center)
+        .areas(area);
+    let [popup] = Layout::vertical([Constraint::Length(height.min(area.height))])
+        .flex(Flex::Center)
+        .areas(popup);
+    popup
+}
+
 /// Centered confirmation dialog for a recursive delete.
-fn render_delete_dialog(frame: &mut Frame, app: &App, area: Rect) {
+fn render_confirm_delete(frame: &mut Frame, targets: &[DeleteTarget], area: Rect) {
     const MAX_LISTED: usize = 8;
-    let targets = &app.pending_delete;
     let recursive: Vec<&str> = targets
         .iter()
         .filter(|t| t.kind == DeleteKind::Recursive)
@@ -82,14 +96,7 @@ fn render_delete_dialog(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
-    let width = (content_width + 4).clamp(30, area.width);
-    let height = (lines.len() as u16 + 2).min(area.height);
-    let [popup] = Layout::horizontal([Constraint::Length(width)])
-        .flex(Flex::Center)
-        .areas(area);
-    let [popup] = Layout::vertical([Constraint::Length(height)])
-        .flex(Flex::Center)
-        .areas(popup);
+    let popup = centered(area, (content_width + 4).max(30), lines.len() as u16 + 2);
 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -98,6 +105,163 @@ fn render_delete_dialog(frame: &mut Frame, app: &App, area: Rect) {
         .padding(ratatui::widgets::Padding::horizontal(1));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// The mass-rename dialog: input fields, a live old → new preview and a summary.
+fn render_rename_many(frame: &mut Frame, d: &mut RenameDialog, area: Rect) {
+    const LABEL_WIDTH: u16 = 11;
+    let dim = Style::new().fg(Color::DarkGray);
+
+    let popup = centered(
+        area,
+        (area.width * 9 / 10).max(50),
+        (area.height * 9 / 10).max(14),
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::styled(" Rename many ", Style::new().fg(ACCENT).bold()).centered())
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let [f0, f1, f2, info, sep1, preview, sep2, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    // Input fields.
+    for (i, row) in [f0, f1, f2].into_iter().enumerate() {
+        let focused = i == d.focus;
+        let label_style = if focused {
+            Style::new().fg(ACCENT).bold()
+        } else {
+            Style::new().fg(Color::Gray)
+        };
+        let label = format!("{:<width$}", FIELD_LABELS[i], width = LABEL_WIDTH as usize);
+        let line = Line::from(vec![
+            Span::styled(label, label_style),
+            Span::raw(d.fields[i].text()),
+        ]);
+        frame.render_widget(Paragraph::new(line), row);
+        if focused {
+            let before = Span::raw(d.fields[i].before_cursor()).width() as u16;
+            let x = (row.x + LABEL_WIDTH + before).min(row.right().saturating_sub(1));
+            frame.set_cursor_position(Position::new(x, row.y));
+        }
+    }
+
+    // Error, or a reminder of the template tokens.
+    let info_line = match &d.error {
+        Some(e) => Line::styled(format!("✗ {e}"), Style::new().fg(Color::Red)),
+        None => Line::styled(
+            "{name} {ext} {file}   {n} {n:3} {n:0}=auto width   {1} {2}… = * or ? in Match",
+            dim,
+        ),
+    };
+    frame.render_widget(Paragraph::new(info_line), info);
+    let rule = "─".repeat(inner.width as usize);
+    frame.render_widget(Paragraph::new(rule.clone()).style(dim), sep1);
+    frame.render_widget(Paragraph::new(rule).style(dim), sep2);
+
+    // Preview.
+    d.page = preview.height as usize;
+    let items = &d.plan.items;
+    let from_width = items
+        .iter()
+        .map(|i| Span::raw(i.from.as_str()).width())
+        .max()
+        .unwrap_or(0)
+        .min(inner.width as usize / 2) as u16;
+    let rows = items.iter().skip(d.scroll).take(d.page).map(|item| {
+        let (to, style) = match &item.status {
+            Status::Ok => (
+                Line::styled(item.to.as_str(), Style::new().fg(Color::Green)),
+                Style::new(),
+            ),
+            Status::Unchanged => (Line::from(item.to.as_str()), dim),
+            Status::Problem(why) => (
+                Line::from(vec![
+                    Span::raw(item.to.as_str()),
+                    Span::styled(
+                        format!("  ✗ {why}"),
+                        Style::new().add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Style::new().fg(Color::Red),
+            ),
+        };
+        Row::new([
+            Cell::from(item.from.as_str()),
+            Cell::from("→"),
+            Cell::from(to),
+        ])
+        .style(style)
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(from_width),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ],
+    );
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No entries match the pattern").style(dim),
+            preview,
+        );
+    } else {
+        frame.render_widget(table, preview);
+    }
+
+    // Summary and key help.
+    let mut summary = vec![Span::raw(format!(
+        "{} matched, {} to rename",
+        items.len(),
+        d.plan.changes()
+    ))];
+    if d.plan.problems > 0 {
+        summary.push(Span::styled(
+            format!(", {} problem(s)", d.plan.problems),
+            Style::new().fg(Color::Red).bold(),
+        ));
+    }
+    if items.len() > d.page {
+        let end = (d.scroll + d.page).min(items.len());
+        summary.push(Span::styled(
+            format!("  [{}-{end}/{}]", d.scroll + 1, items.len()),
+            dim,
+        ));
+    }
+    let enter_style = if d.can_apply() {
+        Style::new().fg(MARK).bold()
+    } else {
+        dim
+    };
+    let help = Line::from(vec![
+        Span::styled("Tab", Style::new().fg(MARK).bold()),
+        Span::raw(" field  "),
+        Span::styled("↑↓", Style::new().fg(MARK).bold()),
+        Span::raw(" scroll  "),
+        Span::styled("Enter", enter_style),
+        Span::raw(" rename  "),
+        Span::styled("Esc", Style::new().fg(MARK).bold()),
+        Span::raw(" cancel"),
+    ]);
+    let [left, right] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(help.width() as u16)])
+            .areas(footer);
+    frame.render_widget(Paragraph::new(Line::from(summary)), left);
+    frame.render_widget(Paragraph::new(help), right);
 }
 
 fn render_panel(frame: &mut Frame, panel: &mut Panel, area: Rect, active: bool) {
@@ -208,10 +372,15 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
 
     let panel = app.active_panel();
     let mode = match app.mode {
-        Mode::Confirm => Span::styled(
-            " CONFIRM ",
-            Style::new().fg(Color::Black).bg(Color::Red).bold(),
-        ),
+        Mode::Dialog => match app.dialog {
+            Some(Dialog::RenameMany(_)) => {
+                Span::styled(" RENAME ", Style::new().fg(Color::Black).bg(MARK).bold())
+            }
+            _ => Span::styled(
+                " CONFIRM ",
+                Style::new().fg(Color::Black).bg(Color::Red).bold(),
+            ),
+        },
         _ => Span::styled(" NORMAL ", Style::new().fg(Color::Black).bg(ACCENT).bold()),
     };
 

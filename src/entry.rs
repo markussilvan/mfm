@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -86,6 +87,45 @@ impl Entry {
     }
 }
 
+/// "Natural" name order: runs of digits compare by numeric value
+/// (`img2` < `img10`), everything else case-insensitively. Ties are broken
+/// by plain byte order so the result is a total order.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let n = take_digits(&mut x);
+                let m = take_digits(&mut y);
+                let (nt, mt) = (n.trim_start_matches('0'), m.trim_start_matches('0'));
+                let ord = nt.len().cmp(&mt.len()).then_with(|| nt.cmp(mt));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(c), Some(d)) => {
+                let ord = c.to_lowercase().cmp(d.to_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+fn take_digits(it: &mut std::iter::Peekable<std::str::Chars>) -> String {
+    let mut s = String::new();
+    while let Some(c) = it.next_if(char::is_ascii_digit) {
+        s.push(c);
+    }
+    s
+}
+
 /// Human readable size, e.g. `512`, `1.5K`, `23M`.
 pub fn format_size(size: u64) -> String {
     const UNITS: [&str; 6] = ["K", "M", "G", "T", "P", "E"];
@@ -111,6 +151,37 @@ pub fn format_size(size: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_order() {
+        let mut names = vec![
+            "img10.jpg",
+            "img2.jpg",
+            "Img1.jpg",
+            "img02.jpg",
+            "b",
+            "A",
+            "img",
+        ];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            [
+                "A",
+                "b",
+                "img",
+                "Img1.jpg",
+                "img02.jpg",
+                "img2.jpg",
+                "img10.jpg"
+            ]
+        );
+        assert_eq!(natural_cmp("x", "x"), Ordering::Equal);
+        assert_eq!(
+            natural_cmp("a99999999999999999999999", "a100000000000000000000000"),
+            Ordering::Less
+        );
+    }
 
     #[test]
     fn sizes() {

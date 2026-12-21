@@ -5,16 +5,19 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cmdline::CmdLine;
+use crate::dialog::{Dialog, Outcome, RenameDialog};
+use crate::entry::EntryKind;
 use crate::ops::{self, DeleteKind, DeleteTarget};
 use crate::panel::Panel;
+use crate::rename;
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     Command,
-    /// A yes/no confirmation dialog is shown (see `App::pending_delete`).
-    Confirm,
+    /// A modal dialog is shown (see `App::dialog`).
+    Dialog,
 }
 
 /// A one-shot message shown in the status line until the next key press.
@@ -33,8 +36,8 @@ pub struct App {
     pub message: Option<Message>,
     /// Text typed in command mode, without the leading `:`.
     pub cmdline: CmdLine,
-    /// Deletion waiting for confirmation in `Mode::Confirm`.
-    pub pending_delete: Vec<DeleteTarget>,
+    /// The open dialog in `Mode::Dialog`.
+    pub dialog: Option<Dialog>,
     quit: bool,
 }
 
@@ -46,7 +49,7 @@ impl App {
             mode: Mode::Normal,
             message: None,
             cmdline: CmdLine::default(),
-            pending_delete: Vec::new(),
+            dialog: None,
             quit: false,
         })
     }
@@ -78,23 +81,35 @@ impl App {
                 self.handle_normal_key(key);
             }
             Mode::Command => self.handle_command_key(key),
-            Mode::Confirm => self.handle_confirm_key(key),
+            Mode::Dialog => self.handle_dialog_key(key),
         }
     }
 
-    fn handle_confirm_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('y' | 'Y') => {
-                let targets = std::mem::take(&mut self.pending_delete);
-                self.mode = Mode::Normal;
-                self.delete(&targets);
-            }
-            KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
-                self.pending_delete.clear();
-                self.mode = Mode::Normal;
-                self.message = Some(Message::Info("Deletion cancelled".into()));
-            }
-            _ => {}
+    fn open_dialog(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.mode = Mode::Dialog;
+    }
+
+    /// Keys go to the open dialog; it is put back unless it was closed.
+    fn handle_dialog_key(&mut self, key: KeyEvent) {
+        let Some(dialog) = self.dialog.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        self.mode = Mode::Normal;
+        match dialog {
+            Dialog::ConfirmDelete(targets) => match key.code {
+                KeyCode::Char('y' | 'Y') => self.delete(&targets),
+                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
+                    self.message = Some(Message::Info("Deletion cancelled".into()));
+                }
+                _ => self.open_dialog(Dialog::ConfirmDelete(targets)),
+            },
+            Dialog::RenameMany(mut d) => match d.handle_key(key) {
+                Outcome::Continue => self.open_dialog(Dialog::RenameMany(d)),
+                Outcome::Cancel => self.message = Some(Message::Info("Rename cancelled".into())),
+                Outcome::Apply => self.apply_rename_many(&d),
+            },
         }
     }
 
@@ -114,6 +129,7 @@ impl App {
             KeyCode::Tab | KeyCode::BackTab => self.active = 1 - self.active,
             KeyCode::Delete => self.rm(),
             KeyCode::Char('m') => self.start_rename(),
+            KeyCode::Char('M') => self.open_rename_many("*", ""),
             _ => self.handle_panel_key(key.code),
         }
     }
@@ -153,28 +169,16 @@ impl App {
         match key.code {
             KeyCode::Esc => self.leave_command_mode(),
             KeyCode::Char('c') if ctrl => self.leave_command_mode(),
-            KeyCode::Char('u') if ctrl => self.cmdline.delete_to_start(),
-            KeyCode::Char('w') if ctrl => self.cmdline.delete_word(),
-            KeyCode::Char('a') if ctrl => self.cmdline.home(),
-            KeyCode::Char('e') if ctrl => self.cmdline.end(),
             KeyCode::Enter => {
                 let line = self.cmdline.take();
                 self.mode = Mode::Normal;
                 self.execute(line.trim());
             }
-            KeyCode::Backspace => {
-                // Like Vim: backspace on an empty command line leaves command mode.
-                if !self.cmdline.backspace() {
-                    self.leave_command_mode();
-                }
+            // Like Vim: backspace on an empty command line leaves command mode.
+            KeyCode::Backspace if self.cmdline.text().is_empty() => self.leave_command_mode(),
+            _ => {
+                self.cmdline.edit(&key);
             }
-            KeyCode::Delete => self.cmdline.delete(),
-            KeyCode::Left => self.cmdline.left(),
-            KeyCode::Right => self.cmdline.right(),
-            KeyCode::Home => self.cmdline.home(),
-            KeyCode::End => self.cmdline.end(),
-            KeyCode::Char(c) if !ctrl => self.cmdline.insert(c),
-            _ => {}
         }
     }
 
@@ -200,6 +204,12 @@ impl App {
             }
             "mkdir" | "md" => self.mkdir(arg),
             "mv" | "rename" => self.mv(arg),
+            "rename-many" | "mmv" => {
+                // `:mmv [MATCH [TEMPLATE]]` – the template may contain spaces.
+                let (pattern, template) = arg.split_once(' ').unwrap_or((arg, ""));
+                let pattern = if pattern.is_empty() { "*" } else { pattern };
+                self.open_rename_many(pattern, template.trim_start());
+            }
             "rm" | "delete" | "del" => {
                 // Refuse arguments so `:rm foo` can't silently delete the
                 // selection instead of `foo`.
@@ -313,8 +323,7 @@ impl App {
         if targets.is_empty() {
             self.message = Some(Message::Error("Nothing to delete".into()));
         } else if targets.iter().any(|t| t.kind == DeleteKind::Recursive) {
-            self.pending_delete = targets;
-            self.mode = Mode::Confirm;
+            self.open_dialog(Dialog::ConfirmDelete(targets));
         } else {
             self.delete(&targets);
         }
@@ -333,6 +342,44 @@ impl App {
                 errors.len(),
                 errors.join("; ")
             )));
+        }
+    }
+
+    /// Open the mass-rename dialog for the marked entries, or for every entry
+    /// in the active panel if none are marked.
+    fn open_rename_many(&mut self, pattern: &str, template: &str) {
+        let panel = self.active_panel();
+        let sources: Vec<String> = if panel.marked_count() > 0 {
+            panel.marked_entries().map(|e| e.name.clone()).collect()
+        } else {
+            panel
+                .entries
+                .iter()
+                .filter(|e| e.kind != EntryKind::Parent)
+                .map(|e| e.name.clone())
+                .collect()
+        };
+        if sources.is_empty() {
+            self.message = Some(Message::Error("Nothing to rename".into()));
+            return;
+        }
+        let dialog = RenameDialog::new(panel.cwd.clone(), sources, pattern, template);
+        self.open_dialog(Dialog::RenameMany(dialog));
+    }
+
+    fn apply_rename_many(&mut self, dialog: &RenameDialog) {
+        let result = rename::apply(&dialog.dir, &dialog.plan);
+        if result.is_ok() {
+            self.active_panel_mut().clear_marks();
+        }
+        self.reload_panels();
+        match result {
+            Ok(n) => {
+                let plural = if n == 1 { "y" } else { "ies" };
+                self.message
+                    .get_or_insert_with(|| Message::Info(format!("Renamed {n} entr{plural}")));
+            }
+            Err(e) => self.message = Some(Message::Error(format!("Rename failed: {e}"))),
         }
     }
 
@@ -462,7 +509,7 @@ mod tests {
         assert!(!tmp.path().join("f").exists());
         select(&mut app, "full");
         app.handle_key(key(KeyCode::Delete));
-        assert_eq!(app.mode, Mode::Confirm);
+        assert_eq!(app.mode, Mode::Dialog);
         app.handle_key(key(KeyCode::Char('y')));
         assert!(!tmp.path().join("full").exists());
     }
@@ -501,7 +548,7 @@ mod tests {
         }
 
         type_command(&mut app, "rm");
-        assert_eq!(app.mode, Mode::Confirm);
+        assert_eq!(app.mode, Mode::Dialog);
         app.handle_key(key(KeyCode::Char('n')));
         assert_eq!(app.mode, Mode::Normal);
         assert!(p.join("full/sub").exists() && p.join("a").exists());
@@ -509,7 +556,7 @@ mod tests {
 
         type_command(&mut app, "rm");
         app.handle_key(key(KeyCode::Char('x'))); // ignored
-        assert_eq!(app.mode, Mode::Confirm);
+        assert_eq!(app.mode, Mode::Dialog);
         app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.mode, Mode::Normal);
         assert!(!p.join("full").exists() && !p.join("a").exists());
@@ -596,6 +643,91 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
         assert!(tmp.path().join("file2.txt").exists());
+    }
+
+    fn rename_dialog(app: &App) -> &RenameDialog {
+        match &app.dialog {
+            Some(Dialog::RenameMany(d)) => d,
+            other => panic!("expected rename dialog, got {other:?}"),
+        }
+    }
+
+    fn type_keys(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn shift_m_renames_marked_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in ["image1.jpg", "image2.jpg", "image10.jpg", "other.txt"] {
+            std::fs::write(tmp.path().join(n), n).unwrap();
+        }
+        let mut app = app_in(&tmp);
+        for n in ["image10.jpg", "image2.jpg"] {
+            select(&mut app, n);
+            app.handle_key(key(KeyCode::Char(' ')));
+        }
+        app.handle_key(key(KeyCode::Char('M')));
+        assert_eq!(app.mode, Mode::Dialog);
+        let froms: Vec<_> = rename_dialog(&app)
+            .plan
+            .items
+            .iter()
+            .map(|i| i.from.as_str())
+            .collect();
+        assert_eq!(froms, ["image2.jpg", "image10.jpg"]); // marked only, natural order
+
+        type_keys(&mut app, "photo_{n:3}.{ext}");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        let p = tmp.path();
+        assert_eq!(
+            std::fs::read_to_string(p.join("photo_001.jpg")).unwrap(),
+            "image2.jpg"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("photo_002.jpg")).unwrap(),
+            "image10.jpg"
+        );
+        assert!(p.join("image1.jpg").exists() && p.join("other.txt").exists());
+        assert_eq!(app.active_panel().marked_count(), 0);
+        assert!(matches!(app.message, Some(Message::Info(_))));
+    }
+
+    #[test]
+    fn mmv_command_prefills_and_applies() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in ["image1.jpg", "image2.jpg", "notes.txt"] {
+            std::fs::write(tmp.path().join(n), "").unwrap();
+        }
+        let mut app = app_in(&tmp);
+        type_command(&mut app, "mmv image*.jpg holiday {1}.jpg");
+        let d = rename_dialog(&app);
+        assert_eq!(d.fields[0].text(), "image*.jpg");
+        assert_eq!(d.fields[1].text(), "holiday {1}.jpg");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(tmp.path().join("holiday 1.jpg").exists());
+        assert!(tmp.path().join("holiday 2.jpg").exists());
+        assert!(tmp.path().join("notes.txt").exists());
+    }
+
+    #[test]
+    fn rename_many_blocked_by_problems_and_cancellable() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in ["a", "b"] {
+            std::fs::write(tmp.path().join(n), "").unwrap();
+        }
+        let mut app = app_in(&tmp);
+        type_command(&mut app, "mmv * same");
+        app.handle_key(key(KeyCode::Enter)); // duplicate names: ignored
+        assert_eq!(app.mode, Mode::Dialog);
+        assert_eq!(rename_dialog(&app).plan.problems, 2);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.dialog.is_none());
+        assert!(tmp.path().join("a").exists() && tmp.path().join("b").exists());
     }
 
     #[test]

@@ -774,6 +774,7 @@ dependencies = [
  "chrono",
  "color-eyre",
  "ratatui",
+ "regex",
  "tempfile",
 ]
 

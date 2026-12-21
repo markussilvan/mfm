@@ -1,2 +1,5 @@
 # Rust generated files
 /target
+
+# Files used for manual testing
+/test-data

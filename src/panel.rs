@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ratatui::widgets::TableState;
 
-use crate::entry::{Entry, EntryKind};
+use crate::entry::{Entry, EntryKind, natural_cmp};
 
 /// One file browser panel: a directory and the selection within its listing.
 #[derive(Debug)]
@@ -121,6 +121,10 @@ impl Panel {
         self.entries.iter().filter(|e| self.is_marked(e))
     }
 
+    pub fn clear_marks(&mut self) {
+        self.marked.clear();
+    }
+
     pub fn marked_count(&self) -> usize {
         self.marked.len()
     }
@@ -210,7 +214,7 @@ impl Panel {
 }
 
 /// Read and sort a directory: `..` first, then directories, then other entries,
-/// each group sorted case-insensitively by name.
+/// each group in natural order (case-insensitive, `img2` before `img10`).
 fn read_entries(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = fs::read_dir(dir)?
         .filter_map(Result::ok)
@@ -221,8 +225,7 @@ fn read_entries(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
     entries.sort_by(|a, b| {
         b.is_dir()
             .cmp(&a.is_dir())
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| natural_cmp(&a.name, &b.name))
     });
 
     if let Some(parent) = dir.parent() {
@@ -261,6 +264,16 @@ mod tests {
             ["..", "Alpha", "beta", "Apple.txt", "zeta.txt"]
         );
         assert_eq!(panel.selected_index(), 0);
+    }
+
+    #[test]
+    fn numbers_sort_naturally() {
+        let tmp = tempfile::tempdir().unwrap();
+        for n in ["img10", "img2", "img1"] {
+            File::create(tmp.path().join(n)).unwrap();
+        }
+        let panel = Panel::new(tmp.path()).unwrap();
+        assert_eq!(names(&panel), ["..", "img1", "img2", "img10"]);
     }
 
     #[test]
