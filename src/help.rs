@@ -22,17 +22,23 @@ const KEYS: &[(&str, &str)] = &[
     ("m", "Rename the entry (opens :mv )"),
     ("M", "Rename many entries (dialog)"),
     ("Delete", "Delete (same as :rm)"),
+    ("c", "Copy (opens :cp ); Enter copies to the other panel"),
+    ("Esc", "Cancel a running copy"),
     (".", "Show / hide hidden files"),
     ("r", "Refresh"),
     (":", "Command mode"),
     ("? F1", "This help"),
-    ("q Ctrl-C", "Quit"),
+    ("q Ctrl-C", "Quit (Ctrl-C also cancels a running copy)"),
 ];
 
 const COMMANDS: &[(&str, &str)] = &[
     (
         ":cd [path]",
         "Change the active panel's directory (~ and relative paths ok)",
+    ),
+    (
+        ":cp [PATTERN…] [-t DIR]",
+        "Copy marked/selected (or matching) entries to the other panel or DIR (:copy)",
     ),
     (
         ":mkdir <name>",

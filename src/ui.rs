@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 use crate::app::{App, Message, Mode, home_dir};
 use crate::dialog::{Dialog, FIELD_LABELS, HelpView, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
+use crate::job::CopyJob;
 use crate::ops::{DeleteKind, DeleteTarget};
 use crate::panel::Panel;
 use crate::rename::Status;
@@ -33,6 +34,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Some(Dialog::ConfirmDelete(targets)) => render_confirm_delete(frame, targets, panels_area),
         Some(Dialog::RenameMany(d)) => render_rename_many(frame, d, panels_area),
         Some(Dialog::Help(h)) => render_help(frame, h, panels_area),
+        Some(Dialog::CopyConflicts { conflicts, target }) => {
+            render_copy_conflicts(frame, conflicts, target, panels_area)
+        }
         None => {}
     }
 }
@@ -106,6 +110,79 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[DeleteTarget], area: Rect
         .padding(ratatui::widgets::Padding::horizontal(1));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// Asks what to do with files that already exist in the copy target.
+fn render_copy_conflicts(frame: &mut Frame, conflicts: &[String], target: &str, area: Rect) {
+    const MAX_LISTED: usize = 8;
+    let key = Style::new().fg(MARK).bold();
+    let mut lines = vec![Line::from(if conflicts.len() == 1 {
+        format!("This already exists in {target}:")
+    } else {
+        format!("{} entries already exist in {target}:", conflicts.len())
+    })];
+    for name in conflicts.iter().take(MAX_LISTED) {
+        lines.push(Line::from(format!("  {name}")));
+    }
+    if conflicts.len() > MAX_LISTED {
+        lines.push(Line::from(format!(
+            "  … and {} more",
+            conflicts.len() - MAX_LISTED
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(
+        Line::from(vec![
+            Span::styled("[o]", key),
+            Span::raw(" Overwrite all   "),
+            Span::styled("[s]", key),
+            Span::raw(" Skip existing   "),
+            Span::styled("[c]", key),
+            Span::raw(" Cancel"),
+        ])
+        .centered(),
+    );
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let popup = centered(area, (content_width + 4).max(30), lines.len() as u16 + 2);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(MARK))
+        .title(Line::styled(" Copy: files exist ", Style::new().fg(MARK).bold()).centered())
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// Status-line text for a running copy.
+fn copy_progress(job: &CopyJob) -> Vec<Span<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    if job.awaiting_decision {
+        return vec![Span::raw(" waiting for your decision…")];
+    }
+    let Some(p) = &job.progress else {
+        return vec![Span::raw(" scanning…  "), Span::styled("Esc: cancel", dim)];
+    };
+    let pct = (p.bytes_done * 100)
+        .checked_div(p.bytes_total)
+        .map(|v| v as usize)
+        .or_else(|| (p.files_done * 100).checked_div(p.files_total))
+        .unwrap_or(100);
+    const BAR: usize = 12;
+    let filled = pct.min(100) * BAR / 100;
+    vec![
+        Span::raw(" ▕"),
+        Span::styled("█".repeat(filled), Style::new().fg(Color::Green)),
+        Span::styled("░".repeat(BAR - filled), dim),
+        Span::raw(format!(
+            "▏ {pct:>3}%  {}/{} files  {}/{}  {}  ",
+            p.files_done,
+            p.files_total,
+            format_size(p.bytes_done),
+            format_size(p.bytes_total),
+            p.current
+        )),
+        Span::styled("Esc: cancel", dim),
+    ]
 }
 
 /// Scrollable help overlay.
@@ -418,24 +495,39 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             Some(Dialog::Help(_)) => {
                 Span::styled(" HELP ", Style::new().fg(Color::Black).bg(ACCENT).bold())
             }
+            Some(Dialog::CopyConflicts { .. }) => {
+                Span::styled(" COPY ", Style::new().fg(Color::Black).bg(MARK).bold())
+            }
             _ => Span::styled(
                 " CONFIRM ",
                 Style::new().fg(Color::Black).bg(Color::Red).bold(),
             ),
         },
+        _ if app.job.is_some() => Span::styled(
+            " COPY ",
+            Style::new().fg(Color::Black).bg(Color::Green).bold(),
+        ),
         _ => Span::styled(" NORMAL ", Style::new().fg(Color::Black).bg(ACCENT).bold()),
     };
 
-    let middle = match &app.message {
-        Some(Message::Error(msg)) => Span::styled(format!(" {msg}"), Style::new().fg(Color::Red)),
-        Some(Message::Info(msg)) => Span::styled(format!(" {msg}"), Style::new().fg(Color::Green)),
-        None => match panel.selected() {
+    let middle = match (&app.message, &app.job) {
+        (Some(Message::Error(msg)), _) => {
+            vec![Span::styled(format!(" {msg}"), Style::new().fg(Color::Red))]
+        }
+        (Some(Message::Info(msg)), _) => {
+            vec![Span::styled(
+                format!(" {msg}"),
+                Style::new().fg(Color::Green),
+            )]
+        }
+        (None, Some(job)) => copy_progress(job),
+        (None, None) => vec![match panel.selected() {
             Some(e) if e.kind == EntryKind::File => {
                 Span::raw(format!(" {}  {}", e.name, format_size(e.size)))
             }
             Some(e) => Span::raw(format!(" {}", e.name)),
             None => Span::raw(" (empty)"),
-        },
+        }],
     };
 
     let mut right = String::new();
@@ -467,12 +559,14 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(right.chars().count() as u16),
     ])
     .areas(area);
-    frame.render_widget(Paragraph::new(Line::from(vec![mode, middle])), left_area);
+    let mut spans = vec![mode];
+    spans.extend(middle);
+    frame.render_widget(Paragraph::new(Line::from(spans)), left_area);
     frame.render_widget(Paragraph::new(right).right_aligned(), right_area);
 }
 
 /// Show the path with the home directory replaced by `~`.
-fn display_path(path: &Path) -> String {
+pub fn display_path(path: &Path) -> String {
     if let Some(home) = home_dir()
         && let Ok(rest) = path.strip_prefix(&home)
     {

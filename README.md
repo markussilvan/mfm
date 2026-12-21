@@ -23,19 +23,22 @@ Both panels start in the current directory unless directories are given.
 | `Tab`                       | Switch active panel             |
 | `Space`                     | Mark / unmark entry, move down  |
 | `Delete`                    | Same as `:rm`                   |
+| `c`                         | Copy: opens `:cp `              |
+| `Esc`                       | Cancel a running copy           |
 | `m`                         | Rename: opens `:mv `            |
 | `M`                         | Rename many (dialog)            |
 | `.`                         | Toggle hidden files             |
 | `r`                         | Refresh                         |
 | `:`                         | Command mode                    |
 | `?`, `F1`                   | Help                            |
-| `q`, `Ctrl-C`               | Quit                            |
+| `q`, `Ctrl-C`               | Quit (`Ctrl-C` also cancels a running copy) |
 
 ### Commands
 
 | Command        | Action                                                        |
 |----------------|---------------------------------------------------------------|
 | `:cd [path]`   | Change the active panel's directory (`~` and relative paths ok) |
+| `:cp [PATTERN…] [-t DIR]` | Copy entries (alias `:copy`), see below                  |
 | `:mkdir <name>` | Create a directory in the active panel's directory          |
 | `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub` |
 | `:mmv [MATCH [TEMPLATE]]` | Open the rename-many dialog, prefilled (alias `:rename-many`) |
@@ -46,6 +49,26 @@ Both panels start in the current directory unless directories are given.
 In command mode `←`/`→`, `Home`/`End` (`Ctrl-A`/`Ctrl-E`) move the cursor,
 `Ctrl-W` deletes a word, `Ctrl-U` deletes to the start of the line, `Esc`
 cancels, and `Backspace` on an empty line returns to normal mode.
+
+### Copying
+
+`:cp [PATTERN…] [-t DIR]` (or `:copy`; `c` opens `:cp `) copies in the
+background while you keep browsing:
+
+- **What:** the marked entries, or the entry under the cursor if nothing is
+  marked. Patterns (`*.txt`, `file?.log`, same globs as `:mmv`) pick matching
+  entries from the active panel; if entries are marked, they filter the marked
+  set. Quote names with spaces: `:cp "my file*.txt"`. Use `--` before a pattern
+  that starts with `-`.
+- **Where:** the other panel's directory, or `-t DIR` (relative to the active
+  panel, `~` works). It must be an existing directory.
+- Directories are copied recursively and merged into existing ones; symlinks are
+  copied as links; permissions and modification times are kept.
+- If files already exist in the target, a dialog lists them first:
+  `o` overwrite all, `s` skip existing, `c`/`Esc` cancel.
+- The status line shows progress; `Esc` cancels. Files are written to a
+  temporary name and renamed into place, so a cancelled or failed copy never
+  leaves a half-written file. Other file commands wait until the copy is done.
 
 ### Renaming many entries
 

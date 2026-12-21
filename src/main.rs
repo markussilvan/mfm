@@ -1,8 +1,10 @@
 mod app;
 mod cmdline;
+mod copy;
 mod dialog;
 mod entry;
 mod help;
+mod job;
 mod ops;
 mod panel;
 mod rename;

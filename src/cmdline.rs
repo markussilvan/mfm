@@ -138,9 +138,77 @@ impl CmdLine {
     }
 }
 
+/// Split command arguments shell-style: whitespace separates words,
+/// `"…"` and `'…'` quote, and a backslash escapes the next character
+/// (except inside single quotes).
+pub fn split_args(s: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    args.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            '\\' => {
+                cur.push(chars.next().ok_or("trailing backslash")?);
+                in_word = true;
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => cur.push(c),
+                        None => return Err("unclosed ' quote".into()),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => cur.push(chars.next().ok_or("unclosed \" quote")?),
+                        Some(c) => cur.push(c),
+                        None => return Err("unclosed \" quote".into()),
+                    }
+                }
+            }
+            c => {
+                cur.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        args.push(cur);
+    }
+    Ok(args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splitting_arguments() {
+        assert_eq!(split_args("  a  b ").unwrap(), ["a", "b"]);
+        assert_eq!(
+            split_args(r#""my file*.txt" 'a b' c\ d -t "x\"y""#).unwrap(),
+            ["my file*.txt", "a b", "c d", "-t", "x\"y"]
+        );
+        assert_eq!(split_args(r#"'it''s' """#).unwrap(), ["its", ""]);
+        assert_eq!(split_args(r"'\n'").unwrap(), [r"\n"]);
+        assert!(split_args("'open").is_err());
+        assert!(split_args("\"open").is_err());
+        assert!(split_args("x\\").is_err());
+        assert!(split_args("").unwrap().is_empty());
+    }
 
     #[test]
     fn editing_in_the_middle() {

@@ -1,0 +1,198 @@
+//! Background copy job: runs the copy engine on a worker thread and talks to
+//! the UI through channels.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::copy::{self, Policy, Progress, Report};
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+pub enum JobEvent {
+    /// Scanning is done. If `conflicts` is not empty the worker waits for a
+    /// `Decision` before copying anything.
+    Scanned {
+        conflicts: Vec<PathBuf>,
+    },
+    Progress(Progress),
+    Done(Report),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Overwrite,
+    Skip,
+    Cancel,
+}
+
+#[derive(Debug)]
+pub struct CopyJob {
+    events: Receiver<JobEvent>,
+    decisions: Sender<Decision>,
+    cancel: Arc<AtomicBool>,
+    /// Latest progress update, if copying has started.
+    pub progress: Option<Progress>,
+    /// True while the worker waits for a conflict decision.
+    pub awaiting_decision: bool,
+    pub target: PathBuf,
+    /// Directory the sources were copied from (to clear marks when done).
+    pub source_dir: PathBuf,
+}
+
+impl CopyJob {
+    pub fn start(sources: Vec<PathBuf>, source_dir: PathBuf, target: PathBuf) -> Self {
+        let (event_tx, events) = mpsc::channel();
+        let (decisions, decision_rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_target = target.clone();
+        thread::spawn(move || {
+            let report = run(
+                &sources,
+                &worker_target,
+                &worker_cancel,
+                &event_tx,
+                &decision_rx,
+            );
+            // The UI may be gone (app quit); nothing to do then.
+            let _ = event_tx.send(JobEvent::Done(report));
+        });
+        Self {
+            events,
+            decisions,
+            cancel,
+            progress: None,
+            awaiting_decision: false,
+            target,
+            source_dir,
+        }
+    }
+
+    /// Collect pending events. Progress events only update `self.progress`.
+    pub fn poll(&mut self) -> Vec<JobEvent> {
+        let mut out = Vec::new();
+        loop {
+            match self.events.try_recv() {
+                Ok(JobEvent::Progress(p)) => self.progress = Some(p),
+                Ok(event) => {
+                    if let JobEvent::Scanned { conflicts } = &event {
+                        self.awaiting_decision = !conflicts.is_empty();
+                    }
+                    out.push(event);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The worker died without reporting (it panicked).
+                    out.push(JobEvent::Done(Report {
+                        errors: vec!["copy worker stopped unexpectedly".into()],
+                        ..Report::default()
+                    }));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn decide(&mut self, decision: Decision) {
+        self.awaiting_decision = false;
+        let _ = self.decisions.send(decision);
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if self.awaiting_decision {
+            self.decide(Decision::Cancel);
+        }
+    }
+}
+
+fn run(
+    sources: &[PathBuf],
+    target: &std::path::Path,
+    cancel: &AtomicBool,
+    events: &Sender<JobEvent>,
+    decisions: &Receiver<Decision>,
+) -> Report {
+    let plan = copy::scan(sources, target);
+    let _ = events.send(JobEvent::Scanned {
+        conflicts: plan.conflicts.clone(),
+    });
+    let policy = if plan.conflicts.is_empty() {
+        Policy::Skip
+    } else {
+        match decisions.recv() {
+            Ok(Decision::Overwrite) => Policy::Overwrite,
+            Ok(Decision::Skip) => Policy::Skip,
+            Ok(Decision::Cancel) | Err(_) => {
+                return Report {
+                    cancelled: true,
+                    ..Report::default()
+                };
+            }
+        }
+    };
+
+    let mut last: Option<Instant> = None;
+    copy::execute(&plan, policy, cancel, |p| {
+        // Throttle, but always send the final update.
+        if last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) || p.files_done == p.files_total {
+            last = Some(Instant::now());
+            let _ = events.send(JobEvent::Progress(p.clone()));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// Poll until the job reports `Done`, answering conflicts with `decision`.
+    fn finish(job: &mut CopyJob, decision: Decision) -> Report {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            for event in job.poll() {
+                match event {
+                    JobEvent::Scanned { conflicts } if !conflicts.is_empty() => {
+                        job.decide(decision)
+                    }
+                    JobEvent::Done(report) => return report,
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("copy job did not finish");
+    }
+
+    #[test]
+    fn job_copies_and_asks_on_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("f"), "new").unwrap();
+
+        let mut job = CopyJob::start(vec![src.join("f")], src.clone(), dst.clone());
+        let report = finish(&mut job, Decision::Cancel);
+        assert_eq!(report.files, 1);
+        assert!(job.progress.is_some());
+
+        fs::write(dst.join("f"), "old").unwrap();
+        let mut job = CopyJob::start(vec![src.join("f")], src.clone(), dst.clone());
+        let report = finish(&mut job, Decision::Cancel);
+        assert!(report.cancelled);
+        assert_eq!(fs::read_to_string(dst.join("f")).unwrap(), "old");
+
+        let mut job = CopyJob::start(vec![src.join("f")], src.clone(), dst.clone());
+        let report = finish(&mut job, Decision::Overwrite);
+        assert_eq!(report.files, 1);
+        assert_eq!(fs::read_to_string(dst.join("f")).unwrap(), "new");
+    }
+}

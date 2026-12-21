@@ -60,6 +60,10 @@ impl Glob {
         self.regex.captures_len() - 1
     }
 
+    pub fn is_match(&self, name: &str) -> bool {
+        self.regex.is_match(name)
+    }
+
     /// The captured texts if `name` matches.
     pub fn captures(&self, name: &str) -> Option<Vec<String>> {
         let caps = self.regex.captures(name)?;

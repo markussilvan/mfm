@@ -14,6 +14,11 @@ pub enum Dialog {
     ConfirmDelete(Vec<DeleteTarget>),
     RenameMany(RenameDialog),
     Help(HelpView),
+    /// Files that already exist in the copy target (relative to `target`).
+    CopyConflicts {
+        conflicts: Vec<String>,
+        target: String,
+    },
 }
 
 /// Scroll state of the help overlay.

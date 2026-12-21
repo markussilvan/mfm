@@ -1,15 +1,18 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use color_eyre::Result;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::cmdline::CmdLine;
+use crate::cmdline::{CmdLine, split_args};
+use crate::copy::{self, Report};
 use crate::dialog::{Dialog, HelpView, Outcome, RenameDialog};
-use crate::entry::EntryKind;
+use crate::entry::{Entry, EntryKind, format_size};
+use crate::job::{CopyJob, Decision, JobEvent};
 use crate::ops::{self, DeleteKind, DeleteTarget};
 use crate::panel::Panel;
-use crate::rename;
+use crate::rename::{self, Glob};
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +41,10 @@ pub struct App {
     pub cmdline: CmdLine,
     /// The open dialog in `Mode::Dialog`.
     pub dialog: Option<Dialog>,
+    /// The running copy, if any.
+    pub job: Option<CopyJob>,
+    /// Conflict list waiting to be shown once the user is back in normal mode.
+    pending_conflicts: Option<Vec<String>>,
     quit: bool,
 }
 
@@ -50,6 +57,8 @@ impl App {
             message: None,
             cmdline: CmdLine::default(),
             dialog: None,
+            job: None,
+            pending_conflicts: None,
             quit: false,
         })
     }
@@ -57,13 +66,84 @@ impl App {
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.quit {
             terminal.draw(|frame| ui::render(frame, &mut self))?;
-            if let Event::Key(key) = event::read()?
+            // While a copy runs, wake up regularly to show its progress.
+            if (self.job.is_none() || event::poll(Duration::from_millis(100))?)
+                && let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
             {
                 self.handle_key(key);
             }
+            self.tick();
         }
+        self.cancel_job_and_wait();
         Ok(())
+    }
+
+    /// Process events from the running copy job.
+    pub fn tick(&mut self) {
+        if let Some(job) = &mut self.job {
+            for event in job.poll() {
+                match event {
+                    JobEvent::Scanned { conflicts } if !conflicts.is_empty() => {
+                        let names = conflicts
+                            .iter()
+                            .map(|p| {
+                                p.strip_prefix(&job.target)
+                                    .unwrap_or(p)
+                                    .display()
+                                    .to_string()
+                            })
+                            .collect();
+                        self.pending_conflicts = Some(names);
+                    }
+                    JobEvent::Scanned { .. } | JobEvent::Progress(_) => {}
+                    JobEvent::Done(report) => {
+                        let job = self.job.take().expect("job is running");
+                        self.pending_conflicts = None;
+                        self.finish_copy(&job, &report);
+                        break;
+                    }
+                }
+            }
+        }
+        if self.mode == Mode::Normal
+            && let Some(conflicts) = self.pending_conflicts.take()
+            && let Some(job) = &self.job
+        {
+            let target = ui::display_path(&job.target);
+            self.open_dialog(Dialog::CopyConflicts { conflicts, target });
+        }
+    }
+
+    /// On exit: stop a running copy and let it remove its temporary file.
+    fn cancel_job_and_wait(&mut self) {
+        let Some(job) = &mut self.job else { return };
+        job.cancel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.job.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            self.tick();
+        }
+    }
+
+    /// Refuse file operations while a copy runs. Returns true if busy.
+    fn busy(&mut self) -> bool {
+        if self.job.is_some() {
+            self.message = Some(Message::Error(
+                "A copy is in progress (Esc cancels it)".into(),
+            ));
+        }
+        self.job.is_some()
+    }
+
+    fn request_quit(&mut self) {
+        if self.job.is_some() {
+            self.message = Some(Message::Error(
+                "A copy is in progress: Esc cancels it, Ctrl-C cancels and quits".into(),
+            ));
+        } else {
+            self.quit = true;
+        }
     }
 
     pub fn active_panel(&self) -> &Panel {
@@ -115,18 +195,40 @@ impl App {
                     self.open_dialog(Dialog::Help(h));
                 }
             }
+            Dialog::CopyConflicts { conflicts, target } => {
+                let decision = match key.code {
+                    KeyCode::Char('o' | 'O') => Decision::Overwrite,
+                    KeyCode::Char('s' | 'S') => Decision::Skip,
+                    KeyCode::Char('c' | 'C' | 'n' | 'N' | 'q') | KeyCode::Esc => Decision::Cancel,
+                    _ => return self.open_dialog(Dialog::CopyConflicts { conflicts, target }),
+                };
+                if let Some(job) = &mut self.job {
+                    job.decide(decision);
+                }
+            }
         }
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if key.code == KeyCode::Char('c') {
+                // Force quit; a running copy is cancelled on the way out.
                 self.quit = true;
             }
             return;
         }
         match key.code {
-            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Esc => {
+                if let Some(job) = &mut self.job {
+                    job.cancel();
+                    self.message = Some(Message::Info("Cancelling copy…".into()));
+                }
+            }
+            KeyCode::Char('c') => {
+                self.cmdline.set("cp ");
+                self.mode = Mode::Command;
+            }
             KeyCode::Char(':') => {
                 self.mode = Mode::Command;
                 self.cmdline.clear();
@@ -201,7 +303,8 @@ impl App {
         };
         match cmd {
             "" => {}
-            "q" | "q!" | "qa" | "qa!" | "quit" => self.quit = true,
+            "q" | "qa" | "quit" => self.request_quit(),
+            "q!" | "qa!" => self.quit = true,
             "cd" => {
                 let target = self.resolve_path(arg);
                 if let Err(e) = self.active_panel_mut().change_dir(&target, None) {
@@ -209,6 +312,13 @@ impl App {
                 }
             }
             "mkdir" | "md" => self.mkdir(arg),
+            "cp" | "copy" => {
+                if !self.busy()
+                    && let Err(e) = self.start_copy(arg)
+                {
+                    self.message = Some(Message::Error(format!("cp: {e}")));
+                }
+            }
             "mv" | "rename" => self.mv(arg),
             "help" | "h" => self.open_dialog(Dialog::Help(HelpView::new())),
             "rename-many" | "mmv" => {
@@ -230,6 +340,106 @@ impl App {
             }
             _ => self.message = Some(Message::Error(format!("Not a command: {cmd}"))),
         }
+    }
+
+    /// `:cp [PATTERN…] [-t TARGET]` – copy in the background. Sources are the
+    /// marked entries (filtered by the patterns, if any), otherwise the entries
+    /// matching the patterns, otherwise the entry under the cursor. The target
+    /// defaults to the other panel's directory.
+    fn start_copy(&mut self, arg: &str) -> std::result::Result<(), String> {
+        let mut patterns = Vec::new();
+        let mut target = None;
+        let mut options = true;
+        let mut args = split_args(arg)?.into_iter();
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "-t" if options => {
+                    if target.is_some() {
+                        return Err("-t given twice".into());
+                    }
+                    let t = args.next().filter(|t| !t.is_empty());
+                    target = Some(t.ok_or("-t needs a target directory")?);
+                }
+                "--" if options => options = false,
+                s if options && s.starts_with('-') && s.len() > 1 => {
+                    return Err(format!(
+                        "unknown option {s} (put -- before patterns that start with -)"
+                    ));
+                }
+                _ => patterns.push(a),
+            }
+        }
+        let globs = patterns
+            .iter()
+            .map(|p| Glob::new(p))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let panel = self.active_panel();
+        let candidates: Vec<&Entry> = if panel.marked_count() > 0 {
+            panel.marked_entries().collect()
+        } else if !globs.is_empty() {
+            panel
+                .entries
+                .iter()
+                .filter(|e| e.kind != EntryKind::Parent)
+                .collect()
+        } else {
+            panel.targets()
+        };
+        let sources: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|e| globs.is_empty() || globs.iter().any(|g| g.is_match(&e.name)))
+            .map(|e| e.path.clone())
+            .collect();
+        if sources.is_empty() {
+            return Err(if globs.is_empty() {
+                "nothing to copy".into()
+            } else {
+                format!("no entries match {}", patterns.join(" "))
+            });
+        }
+
+        let target = match target {
+            Some(t) => self.resolve_path(&t),
+            None => self.panels[1 - self.active].cwd.clone(),
+        };
+        copy::check_sources(&sources, &target)?;
+        let target = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
+        let source_dir = self.active_panel().cwd.clone();
+        self.job = Some(CopyJob::start(sources, source_dir, target));
+        Ok(())
+    }
+
+    fn finish_copy(&mut self, job: &CopyJob, report: &Report) {
+        self.reload_panels();
+        let files = plural(report.files, "file");
+        self.message = Some(if report.cancelled {
+            Message::Info(format!("Copy cancelled after {files}"))
+        } else if report.errors.is_empty() {
+            for panel in &mut self.panels {
+                if panel.cwd == job.source_dir {
+                    panel.clear_marks();
+                }
+            }
+            let skipped = if report.skipped > 0 {
+                format!(", {} skipped", report.skipped)
+            } else {
+                String::new()
+            };
+            Message::Info(format!(
+                "Copied {files} ({}) to {}{skipped}",
+                format_size(report.bytes),
+                ui::display_path(&job.target)
+            ))
+        } else {
+            let shown: Vec<&str> = report.errors.iter().take(3).map(String::as_str).collect();
+            let more = if report.errors.len() > 3 { "; …" } else { "" };
+            Message::Error(format!(
+                "Copied {files}, {} failed: {}{more}",
+                report.errors.len(),
+                shown.join("; ")
+            ))
+        });
     }
 
     /// `:mkdir <name>` – create a directory in the active panel's directory.
@@ -272,6 +482,9 @@ impl App {
     /// `m` – open the command line prefilled with `mv `. Reports right away
     /// if there is no single entry to rename.
     fn start_rename(&mut self) {
+        if self.busy() {
+            return;
+        }
         match self.rename_source() {
             Ok(_) => {
                 self.cmdline.set("mv ");
@@ -284,6 +497,9 @@ impl App {
     /// `:mv <new name>` – rename the marked/selected entry. The new name is
     /// relative to the active panel's directory, so `sub/name` moves it there.
     fn mv(&mut self, arg: &str) {
+        if self.busy() {
+            return;
+        }
         if arg.is_empty() {
             self.message = Some(Message::Error("Usage: mv <new name>".into()));
             return;
@@ -317,6 +533,9 @@ impl App {
     /// `:rm` – delete the marked entries, or the selected one if none are marked.
     /// Non-empty directories need confirmation first.
     fn rm(&mut self) {
+        if self.busy() {
+            return;
+        }
         let mut targets = Vec::new();
         for entry in self.active_panel().targets() {
             match DeleteTarget::new(entry.path.clone(), entry.name.clone()) {
@@ -355,6 +574,9 @@ impl App {
     /// Open the mass-rename dialog for the marked entries, or for every entry
     /// in the active panel if none are marked.
     fn open_rename_many(&mut self, pattern: &str, template: &str) {
+        if self.busy() {
+            return;
+        }
         let panel = self.active_panel();
         let sources: Vec<String> = if panel.marked_count() > 0 {
             panel.marked_entries().map(|e| e.name.clone()).collect()
@@ -411,6 +633,14 @@ impl App {
             return home.join(rest);
         }
         self.active_panel().cwd.join(arg)
+    }
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
     }
 }
 
@@ -765,6 +995,187 @@ mod tests {
             assert_eq!(app.mode, Mode::Normal);
             assert!(app.dialog.is_none() && !app.quit);
         }
+    }
+
+    /// Call `tick()` until `cond` holds (the copy runs on a worker thread).
+    fn wait_for(app: &mut App, cond: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            app.tick();
+            if cond(app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for the copy");
+    }
+
+    fn wait_done(app: &mut App) {
+        wait_for(app, |a| a.job.is_none());
+    }
+
+    /// src/ with a.txt, b.txt, c.log and dir/inner.txt; dst/ empty. The left
+    /// panel shows src, the right one dst.
+    fn copy_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, App) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        std::fs::create_dir_all(src.join("dir")).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        for n in ["a.txt", "b.txt", "c.log", "dir/inner.txt"] {
+            std::fs::write(src.join(n), n).unwrap();
+        }
+        let app = App::new(&src, &dst).unwrap();
+        (tmp, src, dst, app)
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn cp_copies_cursor_entry_to_other_panel() {
+        let (_tmp, _src, dst, mut app) = copy_fixture();
+        select(&mut app, "dir");
+        type_command(&mut app, "cp");
+        assert!(app.job.is_some());
+        wait_done(&mut app);
+        assert_eq!(
+            std::fs::read_to_string(dst.join("dir/inner.txt")).unwrap(),
+            "dir/inner.txt"
+        );
+        assert!(matches!(&app.message, Some(Message::Info(m)) if m.starts_with("Copied 1 file")));
+        // The other panel shows the new entry.
+        assert!(app.panels[1].entries.iter().any(|e| e.name == "dir"));
+    }
+
+    #[test]
+    fn cp_marked_and_patterns() {
+        let (_tmp, _src, dst, mut app) = copy_fixture();
+        for n in ["a.txt", "c.log"] {
+            select(&mut app, n);
+            app.handle_key(key(KeyCode::Char(' ')));
+        }
+        // With marks, the pattern filters the marked set.
+        type_command(&mut app, "copy *.txt");
+        wait_done(&mut app);
+        assert_eq!(listing(&dst), ["a.txt"]);
+        assert_eq!(app.active_panel().marked_count(), 0); // cleared on success
+
+        // Without marks, the pattern picks from the whole listing.
+        type_command(&mut app, "cp *.txt *.log");
+        wait_for(&mut app, |a| a.dialog.is_some()); // a.txt exists now
+        app.handle_key(key(KeyCode::Char('s')));
+        wait_done(&mut app);
+        assert_eq!(listing(&dst), ["a.txt", "b.txt", "c.log"]);
+        assert!(matches!(&app.message, Some(Message::Info(m)) if m.contains("1 skipped")));
+
+        type_command(&mut app, "cp *.zip");
+        assert!(app.job.is_none());
+        assert!(matches!(app.message, Some(Message::Error(_))));
+    }
+
+    #[test]
+    fn cp_target_option() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        select(&mut app, "a.txt");
+        type_command(&mut app, "cp -t dir");
+        wait_done(&mut app);
+        assert!(src.join("dir/a.txt").exists());
+        assert!(listing(&dst).is_empty());
+
+        type_command(&mut app, r#"cp b.txt -t "../dst""#);
+        wait_done(&mut app);
+        assert_eq!(listing(&dst), ["b.txt"]);
+
+        for bad in [
+            "cp -t",
+            "cp -t a -t b",
+            "cp -x",
+            "cp 'open",
+            "cp -t .",
+            "cp -t missing",
+        ] {
+            type_command(&mut app, bad);
+            assert!(app.job.is_none(), "{bad}");
+            assert!(matches!(app.message, Some(Message::Error(_))), "{bad}");
+        }
+        // `--` allows patterns that start with a dash.
+        std::fs::write(src.join("-odd"), "").unwrap();
+        app.panels[0].refresh().unwrap();
+        type_command(&mut app, "cp -- -odd");
+        wait_done(&mut app);
+        assert!(dst.join("-odd").exists());
+    }
+
+    #[test]
+    fn cp_conflict_dialog() {
+        let (_tmp, _src, dst, mut app) = copy_fixture();
+        std::fs::write(dst.join("a.txt"), "old").unwrap();
+        select(&mut app, "a.txt");
+
+        type_command(&mut app, "cp");
+        wait_for(&mut app, |a| a.dialog.is_some());
+        assert!(
+            matches!(&app.dialog, Some(Dialog::CopyConflicts { conflicts, .. }) if conflicts == &["a.txt"])
+        );
+        app.handle_key(key(KeyCode::Esc));
+        wait_done(&mut app);
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+
+        type_command(&mut app, "cp");
+        wait_for(&mut app, |a| a.dialog.is_some());
+        app.handle_key(key(KeyCode::Char('x'))); // ignored, dialog stays
+        assert_eq!(app.mode, Mode::Dialog);
+        app.handle_key(key(KeyCode::Char('o')));
+        wait_done(&mut app);
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "a.txt");
+    }
+
+    #[test]
+    fn busy_while_copying() {
+        let (_tmp, src, _dst, mut app) = copy_fixture();
+        select(&mut app, "a.txt");
+        type_command(&mut app, "cp");
+        // The job stays registered until tick() sees it finish.
+        assert!(app.job.is_some());
+        for cmd in ["cp", "rm", "mv x", "mmv * x"] {
+            type_command(&mut app, cmd);
+            assert!(
+                matches!(&app.message, Some(Message::Error(m)) if m.contains("in progress")),
+                "{cmd}"
+            );
+        }
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.quit);
+        wait_done(&mut app);
+        assert!(src.join("a.txt").exists());
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn cp_refuses_same_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f"), "").unwrap();
+        let mut app = app_in(&tmp); // both panels show the same directory
+        select(&mut app, "f");
+        type_command(&mut app, "cp");
+        assert!(app.job.is_none());
+        assert!(matches!(&app.message, Some(Message::Error(m)) if m.contains("same directory")));
+    }
+
+    #[test]
+    fn c_key_prefills_cp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_in(&tmp);
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.cmdline.text(), "cp ");
     }
 
     #[test]
