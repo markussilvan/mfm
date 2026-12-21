@@ -22,6 +22,7 @@ Both panels start in the current directory unless directories are given.
 | `Backspace`, `h`, `←`       | Parent directory                |
 | `Tab`                       | Switch active panel             |
 | `Space`                     | Mark / unmark entry, move down  |
+| `Delete`                    | Same as `:rm`                   |
 | `.`                         | Toggle hidden files             |
 | `r`                         | Refresh                         |
 | `:`                         | Command mode                    |
@@ -32,6 +33,8 @@ Both panels start in the current directory unless directories are given.
 | Command        | Action                                                        |
 |----------------|---------------------------------------------------------------|
 | `:cd [path]`   | Change the active panel's directory (`~` and relative paths ok) |
+| `:mkdir <name>` | Create a directory in the active panel's directory          |
+| `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories ask for confirmation (`y`/`n`) |
 | `:q`, `:quit`  | Quit                                                          |
 
 In command mode `Esc` cancels, `Ctrl-U` clears the line, and `Backspace` on an

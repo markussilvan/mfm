@@ -125,6 +125,44 @@ impl Panel {
         self.marked.len()
     }
 
+    /// Entries an operation should act on: the marked entries, or if none are
+    /// marked, the entry under the cursor. The `..` entry is never included.
+    pub fn targets(&self) -> Vec<&Entry> {
+        if self.marked.is_empty() {
+            self.selected()
+                .filter(|e| e.kind != EntryKind::Parent)
+                .into_iter()
+                .collect()
+        } else {
+            self.marked_entries().collect()
+        }
+    }
+
+    /// Move the cursor to the entry with the given name, if it exists.
+    pub fn select_name(&mut self, name: &str) {
+        let index = self.selected_index();
+        self.select_name_or(Some(name), index);
+    }
+
+    /// Re-read after the file system changed. If the current directory itself
+    /// no longer exists, move up to the nearest existing ancestor.
+    pub fn reload(&mut self) -> io::Result<()> {
+        let err = match self.refresh() {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let mut dir = self.cwd.clone();
+        while !dir.is_dir() {
+            if !dir.pop() {
+                return Err(err);
+            }
+        }
+        if dir == self.cwd {
+            return Err(err);
+        }
+        self.change_dir(&dir, None)
+    }
+
     pub fn toggle_hidden(&mut self) -> io::Result<()> {
         self.show_hidden = !self.show_hidden;
         if let Err(e) = self.refresh() {

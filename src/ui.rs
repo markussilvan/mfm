@@ -2,13 +2,14 @@ use std::path::Path;
 
 use chrono::{DateTime, Local};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table};
+use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 
 use crate::app::{App, Message, Mode, home_dir};
 use crate::entry::{Entry, EntryKind, format_size};
+use crate::ops::DeleteKind;
 use crate::panel::Panel;
 
 const ACCENT: Color = Color::Cyan;
@@ -26,6 +27,77 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_panel(frame, panel, area, i == active);
     }
     render_status(frame, app, status_area);
+    if app.mode == Mode::Confirm {
+        render_delete_dialog(frame, app, panels_area);
+    }
+}
+
+/// Centered confirmation dialog for a recursive delete.
+fn render_delete_dialog(frame: &mut Frame, app: &App, area: Rect) {
+    const MAX_LISTED: usize = 8;
+    let targets = &app.pending_delete;
+    let recursive: Vec<&str> = targets
+        .iter()
+        .filter(|t| t.kind == DeleteKind::Recursive)
+        .map(|t| t.name.as_str())
+        .collect();
+
+    let warn = Style::new().fg(Color::Red).bold();
+    let mut lines = vec![Line::from(if recursive.len() == 1 {
+        "This directory is not empty:".to_string()
+    } else {
+        format!("{} directories are not empty:", recursive.len())
+    })];
+    for name in recursive.iter().take(MAX_LISTED) {
+        lines.push(Line::styled(
+            format!("  {name}/"),
+            Style::new().fg(Color::Blue).bold(),
+        ));
+    }
+    if recursive.len() > MAX_LISTED {
+        lines.push(Line::from(format!(
+            "  … and {} more",
+            recursive.len() - MAX_LISTED
+        )));
+    }
+    lines.push(Line::from(""));
+    let others = targets.len() - recursive.len();
+    let what = if others > 0 {
+        format!("Delete them recursively, and {others} other item(s)?")
+    } else if recursive.len() == 1 {
+        "Delete it and everything in it?".to_string()
+    } else {
+        "Delete them and everything in them?".to_string()
+    };
+    lines.push(Line::styled(what, warn));
+    lines.push(Line::from(""));
+    lines.push(
+        Line::from(vec![
+            Span::styled("[y]", Style::new().fg(MARK).bold()),
+            Span::raw(" Yes    "),
+            Span::styled("[n]", Style::new().fg(MARK).bold()),
+            Span::raw(" No"),
+        ])
+        .centered(),
+    );
+
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let width = (content_width + 4).clamp(30, area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let [popup] = Layout::horizontal([Constraint::Length(width)])
+        .flex(Flex::Center)
+        .areas(area);
+    let [popup] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(popup);
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(Color::Red))
+        .title(Line::styled(" Delete ", warn).centered())
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 fn render_panel(frame: &mut Frame, panel: &mut Panel, area: Rect, active: bool) {
@@ -134,10 +206,17 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let panel = app.active_panel();
-    let mode = Span::styled(" NORMAL ", Style::new().fg(Color::Black).bg(ACCENT).bold());
+    let mode = match app.mode {
+        Mode::Confirm => Span::styled(
+            " CONFIRM ",
+            Style::new().fg(Color::Black).bg(Color::Red).bold(),
+        ),
+        _ => Span::styled(" NORMAL ", Style::new().fg(Color::Black).bg(ACCENT).bold()),
+    };
 
     let middle = match &app.message {
         Some(Message::Error(msg)) => Span::styled(format!(" {msg}"), Style::new().fg(Color::Red)),
+        Some(Message::Info(msg)) => Span::styled(format!(" {msg}"), Style::new().fg(Color::Green)),
         None => match panel.selected() {
             Some(e) if e.kind == EntryKind::File => {
                 Span::raw(format!(" {}  {}", e.name, format_size(e.size)))

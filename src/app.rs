@@ -4,6 +4,7 @@ use color_eyre::Result;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::ops::{self, DeleteKind, DeleteTarget};
 use crate::panel::Panel;
 use crate::ui;
 
@@ -11,11 +12,14 @@ use crate::ui;
 pub enum Mode {
     Normal,
     Command,
+    /// A yes/no confirmation dialog is shown (see `App::pending_delete`).
+    Confirm,
 }
 
 /// A one-shot message shown in the status line until the next key press.
 #[derive(Debug, Clone)]
 pub enum Message {
+    Info(String),
     Error(String),
 }
 
@@ -28,6 +32,8 @@ pub struct App {
     pub message: Option<Message>,
     /// Text typed in command mode, without the leading `:`.
     pub cmdline: String,
+    /// Deletion waiting for confirmation in `Mode::Confirm`.
+    pub pending_delete: Vec<DeleteTarget>,
     quit: bool,
 }
 
@@ -39,6 +45,7 @@ impl App {
             mode: Mode::Normal,
             message: None,
             cmdline: String::new(),
+            pending_delete: Vec::new(),
             quit: false,
         })
     }
@@ -70,6 +77,23 @@ impl App {
                 self.handle_normal_key(key);
             }
             Mode::Command => self.handle_command_key(key),
+            Mode::Confirm => self.handle_confirm_key(key),
+        }
+    }
+
+    fn handle_confirm_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y' | 'Y') => {
+                let targets = std::mem::take(&mut self.pending_delete);
+                self.mode = Mode::Normal;
+                self.delete(&targets);
+            }
+            KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
+                self.pending_delete.clear();
+                self.mode = Mode::Normal;
+                self.message = Some(Message::Info("Deletion cancelled".into()));
+            }
+            _ => {}
         }
     }
 
@@ -87,6 +111,7 @@ impl App {
                 self.cmdline.clear();
             }
             KeyCode::Tab | KeyCode::BackTab => self.active = 1 - self.active,
+            KeyCode::Delete => self.rm(),
             _ => self.handle_panel_key(key.code),
         }
     }
@@ -163,7 +188,92 @@ impl App {
                     self.message = Some(Message::Error(format!("cd {}: {e}", target.display())));
                 }
             }
+            "mkdir" | "md" => self.mkdir(arg),
+            "rm" | "delete" | "del" => {
+                // Refuse arguments so `:rm foo` can't silently delete the
+                // selection instead of `foo`.
+                if arg.is_empty() {
+                    self.rm();
+                } else {
+                    self.message = Some(Message::Error(
+                        "rm takes no arguments: it deletes the marked or selected entries".into(),
+                    ));
+                }
+            }
             _ => self.message = Some(Message::Error(format!("Not a command: {cmd}"))),
+        }
+    }
+
+    /// `:mkdir <name>` – create a directory in the active panel's directory.
+    fn mkdir(&mut self, arg: &str) {
+        if arg.is_empty() {
+            self.message = Some(Message::Error("Usage: mkdir <name>".into()));
+            return;
+        }
+        let path = self.resolve_path(arg);
+        if let Err(e) = ops::mkdir(&path) {
+            self.message = Some(Message::Error(format!("mkdir {arg}: {e}")));
+            return;
+        }
+        self.reload_panels();
+        // Put the cursor on the new directory when it is in the current listing.
+        let panel = self.active_panel_mut();
+        if path.parent() == Some(panel.cwd.as_path())
+            && let Some(name) = path.file_name()
+        {
+            panel.select_name(&name.to_string_lossy());
+        }
+        // Keep a reload error visible rather than the success note.
+        self.message
+            .get_or_insert_with(|| Message::Info(format!("Created {arg}")));
+    }
+
+    /// `:rm` – delete the marked entries, or the selected one if none are marked.
+    /// Non-empty directories need confirmation first.
+    fn rm(&mut self) {
+        let mut targets = Vec::new();
+        for entry in self.active_panel().targets() {
+            match DeleteTarget::new(entry.path.clone(), entry.name.clone()) {
+                Ok(t) => targets.push(t),
+                Err(e) => {
+                    self.message = Some(Message::Error(format!("rm {}: {e}", entry.name)));
+                    return;
+                }
+            }
+        }
+        if targets.is_empty() {
+            self.message = Some(Message::Error("Nothing to delete".into()));
+        } else if targets.iter().any(|t| t.kind == DeleteKind::Recursive) {
+            self.pending_delete = targets;
+            self.mode = Mode::Confirm;
+        } else {
+            self.delete(&targets);
+        }
+    }
+
+    fn delete(&mut self, targets: &[DeleteTarget]) {
+        let (deleted, errors) = ops::delete_all(targets);
+        self.reload_panels();
+        let plural = if deleted == 1 { "" } else { "s" };
+        if errors.is_empty() {
+            self.message
+                .get_or_insert_with(|| Message::Info(format!("Deleted {deleted} item{plural}")));
+        } else {
+            self.message = Some(Message::Error(format!(
+                "Deleted {deleted} item{plural}, {} failed: {}",
+                errors.len(),
+                errors.join("; ")
+            )));
+        }
+    }
+
+    /// Re-read both panels after a file system change (they may show the same
+    /// directory, or the inactive one may be inside a deleted directory).
+    fn reload_panels(&mut self) {
+        for panel in &mut self.panels {
+            if let Err(e) = panel.reload() {
+                self.message = Some(Message::Error(e.to_string()));
+            }
         }
     }
 
@@ -228,6 +338,127 @@ mod tests {
         assert!(matches!(app.message, Some(Message::Error(_))));
         type_command(&mut app, "q");
         assert!(app.quit);
+    }
+
+    fn app_in(tmp: &tempfile::TempDir) -> App {
+        App::new(tmp.path(), tmp.path()).unwrap()
+    }
+
+    fn select(app: &mut App, name: &str) {
+        app.panels[app.active].select_name(name);
+        assert_eq!(app.active_panel().selected().unwrap().name, name);
+    }
+
+    #[test]
+    fn mkdir_creates_and_selects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_in(&tmp);
+        type_command(&mut app, "mkdir new dir");
+        assert!(tmp.path().join("new dir").is_dir());
+        assert_eq!(app.active_panel().selected().unwrap().name, "new dir");
+        // The other panel shows the same directory and is refreshed too.
+        assert!(app.panels[1].entries.iter().any(|e| e.name == "new dir"));
+        assert!(matches!(app.message, Some(Message::Info(_))));
+
+        type_command(&mut app, "mkdir new dir");
+        assert!(matches!(app.message, Some(Message::Error(_))));
+        type_command(&mut app, "mkdir");
+        assert!(matches!(app.message, Some(Message::Error(_))));
+    }
+
+    #[test]
+    fn rm_file_and_empty_dir_without_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::File::create(tmp.path().join("f")).unwrap();
+        std::fs::create_dir(tmp.path().join("d")).unwrap();
+        let mut app = app_in(&tmp);
+        select(&mut app, "f");
+        type_command(&mut app, "rm");
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!tmp.path().join("f").exists());
+        select(&mut app, "d");
+        type_command(&mut app, "rm");
+        assert!(!tmp.path().join("d").exists());
+        assert_eq!(app.active_panel().entries.len(), 1); // only ".."
+    }
+
+    #[test]
+    fn delete_key_acts_like_rm() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::File::create(tmp.path().join("f")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("full/sub")).unwrap();
+        let mut app = app_in(&tmp);
+        select(&mut app, "f");
+        app.handle_key(key(KeyCode::Delete));
+        assert!(!tmp.path().join("f").exists());
+        select(&mut app, "full");
+        app.handle_key(key(KeyCode::Delete));
+        assert_eq!(app.mode, Mode::Confirm);
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!tmp.path().join("full").exists());
+    }
+
+    #[test]
+    fn rm_on_parent_entry_does_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_in(&tmp);
+        type_command(&mut app, "rm");
+        assert!(matches!(app.message, Some(Message::Error(_))));
+        assert!(tmp.path().exists());
+    }
+
+    #[test]
+    fn rm_with_argument_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::File::create(tmp.path().join("f")).unwrap();
+        let mut app = app_in(&tmp);
+        select(&mut app, "f");
+        type_command(&mut app, "rm other");
+        assert!(tmp.path().join("f").exists());
+        assert!(matches!(app.message, Some(Message::Error(_))));
+    }
+
+    #[test]
+    fn rm_marked_with_nonempty_dir_asks_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::create_dir_all(p.join("full/sub")).unwrap();
+        std::fs::File::create(p.join("a")).unwrap();
+        std::fs::File::create(p.join("b")).unwrap();
+        let mut app = app_in(&tmp);
+        for name in ["full", "a"] {
+            select(&mut app, name);
+            app.handle_key(key(KeyCode::Char(' ')));
+        }
+
+        type_command(&mut app, "rm");
+        assert_eq!(app.mode, Mode::Confirm);
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(p.join("full/sub").exists() && p.join("a").exists());
+        assert_eq!(app.active_panel().marked_count(), 2);
+
+        type_command(&mut app, "rm");
+        app.handle_key(key(KeyCode::Char('x'))); // ignored
+        assert_eq!(app.mode, Mode::Confirm);
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!p.join("full").exists() && !p.join("a").exists());
+        assert!(p.join("b").exists());
+        assert_eq!(app.active_panel().marked_count(), 0);
+    }
+
+    #[test]
+    fn other_panel_inside_deleted_dir_moves_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::create_dir_all(p.join("full/deep")).unwrap();
+        let mut app = App::new(p, &p.join("full/deep")).unwrap();
+        select(&mut app, "full");
+        type_command(&mut app, "rm");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!p.join("full").exists());
+        assert_eq!(app.panels[1].cwd, std::fs::canonicalize(p).unwrap());
     }
 
     #[test]

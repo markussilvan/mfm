@@ -1,5 +1,6 @@
 mod app;
 mod entry;
+mod ops;
 mod panel;
 mod ui;
 
