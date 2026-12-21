@@ -23,6 +23,7 @@ Both panels start in the current directory unless directories are given.
 | `Tab`                       | Switch active panel             |
 | `Space`                     | Mark / unmark entry, move down  |
 | `Delete`                    | Same as `:rm`                   |
+| `d`                         | Delete: opens `:rm`, Enter confirms |
 | `c`                         | Copy: opens `:cp `              |
 | `Esc`                       | Cancel a running copy           |
 | `m`                         | Rename: opens `:mv `            |

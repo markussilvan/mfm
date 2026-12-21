@@ -22,6 +22,7 @@ const KEYS: &[(&str, &str)] = &[
     ("m", "Rename the entry (opens :mv )"),
     ("M", "Rename many entries (dialog)"),
     ("Delete", "Delete (same as :rm)"),
+    ("d", "Delete: opens :rm, Enter confirms"),
     ("c", "Copy (opens :cp ); Enter copies to the other panel"),
     ("Esc", "Cancel a running copy"),
     (".", "Show / hide hidden files"),

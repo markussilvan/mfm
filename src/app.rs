@@ -229,6 +229,11 @@ impl App {
                 self.cmdline.set("cp ");
                 self.mode = Mode::Command;
             }
+            KeyCode::Char('d') => {
+                // Prefilled, so Enter confirms; Delete deletes immediately.
+                self.cmdline.set("rm");
+                self.mode = Mode::Command;
+            }
             KeyCode::Char(':') => {
                 self.mode = Mode::Command;
                 self.cmdline.clear();
@@ -1167,6 +1172,20 @@ mod tests {
         type_command(&mut app, "cp");
         assert!(app.job.is_none());
         assert!(matches!(&app.message, Some(Message::Error(m)) if m.contains("same directory")));
+    }
+
+    #[test]
+    fn d_key_prefills_rm_and_enter_deletes() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f"), "").unwrap();
+        let mut app = app_in(&tmp);
+        select(&mut app, "f");
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.cmdline.text(), "rm");
+        assert!(tmp.path().join("f").exists()); // nothing deleted yet
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!tmp.path().join("f").exists());
     }
 
     #[test]
