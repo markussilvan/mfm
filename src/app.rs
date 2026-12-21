@@ -4,6 +4,7 @@ use color_eyre::Result;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::cmdline::CmdLine;
 use crate::ops::{self, DeleteKind, DeleteTarget};
 use crate::panel::Panel;
 use crate::ui;
@@ -31,7 +32,7 @@ pub struct App {
     pub mode: Mode,
     pub message: Option<Message>,
     /// Text typed in command mode, without the leading `:`.
-    pub cmdline: String,
+    pub cmdline: CmdLine,
     /// Deletion waiting for confirmation in `Mode::Confirm`.
     pub pending_delete: Vec<DeleteTarget>,
     quit: bool,
@@ -44,7 +45,7 @@ impl App {
             active: 0,
             mode: Mode::Normal,
             message: None,
-            cmdline: String::new(),
+            cmdline: CmdLine::default(),
             pending_delete: Vec::new(),
             quit: false,
         })
@@ -112,6 +113,7 @@ impl App {
             }
             KeyCode::Tab | KeyCode::BackTab => self.active = 1 - self.active,
             KeyCode::Delete => self.rm(),
+            KeyCode::Char('m') => self.start_rename(),
             _ => self.handle_panel_key(key.code),
         }
     }
@@ -151,19 +153,27 @@ impl App {
         match key.code {
             KeyCode::Esc => self.leave_command_mode(),
             KeyCode::Char('c') if ctrl => self.leave_command_mode(),
-            KeyCode::Char('u') if ctrl => self.cmdline.clear(),
+            KeyCode::Char('u') if ctrl => self.cmdline.delete_to_start(),
+            KeyCode::Char('w') if ctrl => self.cmdline.delete_word(),
+            KeyCode::Char('a') if ctrl => self.cmdline.home(),
+            KeyCode::Char('e') if ctrl => self.cmdline.end(),
             KeyCode::Enter => {
-                let line = std::mem::take(&mut self.cmdline);
+                let line = self.cmdline.take();
                 self.mode = Mode::Normal;
                 self.execute(line.trim());
             }
             KeyCode::Backspace => {
                 // Like Vim: backspace on an empty command line leaves command mode.
-                if self.cmdline.pop().is_none() {
+                if !self.cmdline.backspace() {
                     self.leave_command_mode();
                 }
             }
-            KeyCode::Char(c) if !ctrl => self.cmdline.push(c),
+            KeyCode::Delete => self.cmdline.delete(),
+            KeyCode::Left => self.cmdline.left(),
+            KeyCode::Right => self.cmdline.right(),
+            KeyCode::Home => self.cmdline.home(),
+            KeyCode::End => self.cmdline.end(),
+            KeyCode::Char(c) if !ctrl => self.cmdline.insert(c),
             _ => {}
         }
     }
@@ -189,6 +199,7 @@ impl App {
                 }
             }
             "mkdir" | "md" => self.mkdir(arg),
+            "mv" | "rename" => self.mv(arg),
             "rm" | "delete" | "del" => {
                 // Refuse arguments so `:rm foo` can't silently delete the
                 // selection instead of `foo`.
@@ -226,6 +237,64 @@ impl App {
         // Keep a reload error visible rather than the success note.
         self.message
             .get_or_insert_with(|| Message::Info(format!("Created {arg}")));
+    }
+
+    /// The single entry `:mv` acts on: the marked one, or the one under the
+    /// cursor if nothing is marked.
+    fn rename_source(&self) -> Result<(PathBuf, String), String> {
+        match self.active_panel().targets().as_slice() {
+            [entry] => Ok((entry.path.clone(), entry.name.clone())),
+            [] => Err("Nothing to rename".into()),
+            many => Err(format!(
+                "mv renames a single entry, but {} are marked",
+                many.len()
+            )),
+        }
+    }
+
+    /// `m` – open the command line prefilled with `mv `. Reports right away
+    /// if there is no single entry to rename.
+    fn start_rename(&mut self) {
+        match self.rename_source() {
+            Ok(_) => {
+                self.cmdline.set("mv ");
+                self.mode = Mode::Command;
+            }
+            Err(e) => self.message = Some(Message::Error(e)),
+        }
+    }
+
+    /// `:mv <new name>` – rename the marked/selected entry. The new name is
+    /// relative to the active panel's directory, so `sub/name` moves it there.
+    fn mv(&mut self, arg: &str) {
+        if arg.is_empty() {
+            self.message = Some(Message::Error("Usage: mv <new name>".into()));
+            return;
+        }
+        let (from, name) = match self.rename_source() {
+            Ok(source) => source,
+            Err(e) => {
+                self.message = Some(Message::Error(e));
+                return;
+            }
+        };
+        let to = self.resolve_path(arg);
+        if to == from {
+            return;
+        }
+        if let Err(e) = ops::rename(&from, &to) {
+            self.message = Some(Message::Error(format!("mv {name}: {e}")));
+            return;
+        }
+        self.reload_panels();
+        let panel = self.active_panel_mut();
+        if to.parent() == Some(panel.cwd.as_path())
+            && let Some(new_name) = to.file_name()
+        {
+            panel.select_name(&new_name.to_string_lossy());
+        }
+        self.message
+            .get_or_insert_with(|| Message::Info(format!("Renamed {name} to {arg}")));
     }
 
     /// `:rm` – delete the marked entries, or the selected one if none are marked.
@@ -462,6 +531,74 @@ mod tests {
     }
 
     #[test]
+    fn mv_renames_selected_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(p.join("old.txt"), "x").unwrap();
+        std::fs::write(p.join("taken"), "keep").unwrap();
+        std::fs::create_dir(p.join("dir")).unwrap();
+        let mut app = app_in(&tmp);
+
+        select(&mut app, "old.txt");
+        type_command(&mut app, "mv new name.txt");
+        assert!(!p.join("old.txt").exists() && p.join("new name.txt").exists());
+        assert_eq!(app.active_panel().selected().unwrap().name, "new name.txt");
+
+        type_command(&mut app, "mv taken");
+        assert!(matches!(app.message, Some(Message::Error(_))));
+        assert_eq!(std::fs::read_to_string(p.join("taken")).unwrap(), "keep");
+
+        select(&mut app, "dir");
+        type_command(&mut app, "mv renamed");
+        assert!(p.join("renamed").is_dir());
+    }
+
+    #[test]
+    fn mv_needs_exactly_one_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(p.join("a"), "").unwrap();
+        std::fs::write(p.join("b"), "").unwrap();
+        let mut app = app_in(&tmp);
+        type_command(&mut app, "mv x"); // cursor on ".."
+        assert!(matches!(app.message, Some(Message::Error(_))));
+
+        select(&mut app, "a");
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        type_command(&mut app, "mv x");
+        assert!(matches!(app.message, Some(Message::Error(_))));
+        assert!(p.join("a").exists() && p.join("b").exists());
+
+        // With exactly one marked, that one is renamed even if the cursor is elsewhere.
+        select(&mut app, "a");
+        app.handle_key(key(KeyCode::Char(' '))); // unmark a; only b stays marked
+        select(&mut app, "a");
+        type_command(&mut app, "mv x");
+        assert!(p.join("a").exists() && p.join("x").exists() && !p.join("b").exists());
+    }
+
+    #[test]
+    fn m_key_prefills_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("file.txt"), "").unwrap();
+        let mut app = app_in(&tmp);
+        app.handle_key(key(KeyCode::Char('m'))); // on ".."
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(matches!(app.message, Some(Message::Error(_))));
+
+        select(&mut app, "file.txt");
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.cmdline.text(), "mv ");
+        for c in "file2.txt".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(tmp.path().join("file2.txt").exists());
+    }
+
+    #[test]
     fn escape_cancels_command() {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = App::new(tmp.path(), tmp.path()).unwrap();
@@ -470,6 +607,6 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.mode, Mode::Normal);
         assert!(!app.quit);
-        assert!(app.cmdline.is_empty());
+        assert!(app.cmdline.text().is_empty());
     }
 }

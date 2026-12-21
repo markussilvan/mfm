@@ -198,8 +198,9 @@ fn entry_row(entry: &Entry, marked: bool) -> Row<'_> {
 
 fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     if app.mode == Mode::Command {
-        let line = format!(":{}", app.cmdline);
-        let cursor_x = area.x + (line.chars().count() as u16).min(area.width.saturating_sub(1));
+        let line = format!(":{}", app.cmdline.text());
+        let before = Span::raw(app.cmdline.before_cursor()).width() as u16 + 1;
+        let cursor_x = area.x + before.min(area.width.saturating_sub(1));
         frame.render_widget(Paragraph::new(line), area);
         frame.set_cursor_position(Position::new(cursor_x, area.y));
         return;

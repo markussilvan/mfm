@@ -65,6 +65,18 @@ pub fn delete_all(targets: &[DeleteTarget]) -> (usize, Vec<String>) {
     (deleted, errors)
 }
 
+/// Rename (or move within the same file system) `from` to `to`.
+/// Unlike a plain `fs::rename`, never replaces an existing file or directory.
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "target already exists",
+        ));
+    }
+    fs::rename(from, to)
+}
+
 /// Create a single new directory (the parent must exist).
 pub fn mkdir(path: &Path) -> io::Result<()> {
     fs::create_dir(path)
@@ -135,6 +147,24 @@ mod tests {
         t.delete().unwrap();
         assert!(!link.exists());
         assert!(dir.join("keep").exists());
+    }
+
+    #[test]
+    fn rename_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b, c) = (
+            tmp.path().join("a"),
+            tmp.path().join("b"),
+            tmp.path().join("c"),
+        );
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let err = rename(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        rename(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&c).unwrap(), "A");
     }
 
     #[test]

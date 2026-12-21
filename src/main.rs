@@ -1,4 +1,5 @@
 mod app;
+mod cmdline;
 mod entry;
 mod ops;
 mod panel;
