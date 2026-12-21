@@ -99,6 +99,10 @@ impl App {
             KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Left => panel.go_parent(),
             KeyCode::Char('.') => panel.toggle_hidden(),
             KeyCode::Char('r') => panel.refresh(),
+            KeyCode::Char(' ') => {
+                panel.toggle_mark();
+                Ok(())
+            }
             _ => {
                 match code {
                     KeyCode::Char('j') | KeyCode::Down => panel.move_by(1),

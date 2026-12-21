@@ -12,6 +12,7 @@ use crate::entry::{Entry, EntryKind, format_size};
 use crate::panel::Panel;
 
 const ACCENT: Color = Color::Cyan;
+const MARK: Color = Color::Yellow;
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let [panels_area, status_area] =
@@ -55,7 +56,10 @@ fn render_panel(frame: &mut Frame, panel: &mut Panel, area: Rect, active: bool) 
     // Visible rows = height - 2 borders - 1 column header.
     panel.page_size = list_area.height.saturating_sub(3) as usize;
 
-    let rows = panel.entries.iter().map(entry_row);
+    let rows = panel
+        .entries
+        .iter()
+        .map(|e| entry_row(e, panel.is_marked(e)));
     let highlight = if active {
         Style::new().add_modifier(Modifier::REVERSED)
     } else {
@@ -77,7 +81,7 @@ fn render_panel(frame: &mut Frame, panel: &mut Panel, area: Rect, active: bool) 
     frame.render_stateful_widget(table, list_area, &mut panel.state);
 }
 
-fn entry_row(entry: &Entry) -> Row<'_> {
+fn entry_row(entry: &Entry, marked: bool) -> Row<'_> {
     let (name, style) = match entry.kind {
         EntryKind::Parent => ("/..".to_string(), Style::new().fg(Color::Blue).bold()),
         EntryKind::Dir => (
@@ -106,6 +110,12 @@ fn entry_row(entry: &Entry) -> Row<'_> {
                 .to_string()
         })
         .unwrap_or_default();
+    // Marked entries get a leading `*` and a distinct colour.
+    let (name, style) = if marked {
+        (format!("*{name}"), Style::new().fg(MARK).bold())
+    } else {
+        (format!(" {name}"), style)
+    };
     Row::new([
         Cell::from(name),
         Cell::from(Line::from(size).right_aligned()),
@@ -138,6 +148,18 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let mut right = String::new();
+    if panel.marked_count() > 0 {
+        let size: u64 = panel
+            .marked_entries()
+            .filter(|e| e.kind == EntryKind::File)
+            .map(|e| e.size)
+            .sum();
+        right.push_str(&format!(
+            "{} marked ({})  ",
+            panel.marked_count(),
+            format_size(size)
+        ));
+    }
     if panel.show_hidden {
         right.push_str("[hidden] ");
     }

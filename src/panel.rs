@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use ratatui::widgets::TableState;
 
-use crate::entry::Entry;
+use crate::entry::{Entry, EntryKind};
 
 /// One file browser panel: a directory and the selection within its listing.
 #[derive(Debug)]
@@ -15,6 +16,8 @@ pub struct Panel {
     pub show_hidden: bool,
     /// Number of visible rows, updated on every render; used for paging.
     pub page_size: usize,
+    /// Names of the marked (multi-selected) entries in the current directory.
+    marked: HashSet<String>,
 }
 
 impl Panel {
@@ -27,6 +30,7 @@ impl Panel {
             state: TableState::default(),
             show_hidden: false,
             page_size: 10,
+            marked: HashSet::new(),
         };
         panel.select_index(0);
         Ok(panel)
@@ -47,6 +51,7 @@ impl Panel {
         let entries = read_entries(&dir, self.show_hidden)?;
         self.cwd = dir;
         self.entries = entries;
+        self.marked.clear();
         *self.state.offset_mut() = 0;
         self.select_name_or(select, 0);
         Ok(())
@@ -57,7 +62,7 @@ impl Panel {
         let Some(entry) = self.selected() else {
             return Ok(());
         };
-        if entry.kind == crate::entry::EntryKind::Parent {
+        if entry.kind == EntryKind::Parent {
             return self.go_parent();
         }
         if entry.is_dir() {
@@ -86,8 +91,38 @@ impl Panel {
         let name = self.selected().map(|e| e.name.clone());
         let index = self.selected_index();
         self.entries = read_entries(&self.cwd, self.show_hidden)?;
+        // Drop marks of entries that disappeared (deleted, or now hidden).
+        let names: HashSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+        self.marked.retain(|n| names.contains(n.as_str()));
         self.select_name_or(name.as_deref(), index);
         Ok(())
+    }
+
+    /// Toggle the mark of the entry under the cursor and move to the next one.
+    /// The `..` entry cannot be marked.
+    pub fn toggle_mark(&mut self) {
+        if let Some(entry) = self.selected()
+            && entry.kind != EntryKind::Parent
+        {
+            let name = entry.name.clone();
+            if !self.marked.remove(&name) {
+                self.marked.insert(name);
+            }
+        }
+        self.move_by(1);
+    }
+
+    pub fn is_marked(&self, entry: &Entry) -> bool {
+        self.marked.contains(&entry.name)
+    }
+
+    /// Marked entries in listing order.
+    pub fn marked_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|e| self.is_marked(e))
+    }
+
+    pub fn marked_count(&self) -> usize {
+        self.marked.len()
     }
 
     pub fn toggle_hidden(&mut self) -> io::Result<()> {
@@ -262,6 +297,53 @@ mod tests {
         );
         assert_eq!(panel.cwd, before);
         assert_eq!(panel.selected_index(), 1);
+    }
+
+    fn marked_names(panel: &Panel) -> Vec<&str> {
+        panel.marked_entries().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn marking_toggles_and_advances() {
+        let tmp = fixture();
+        let mut panel = Panel::new(tmp.path()).unwrap();
+        panel.toggle_mark(); // ".." is not markable, but the cursor moves on
+        assert_eq!(panel.marked_count(), 0);
+        assert_eq!(panel.selected().unwrap().name, "Alpha");
+        panel.toggle_mark(); // Alpha
+        panel.move_by(1);
+        panel.toggle_mark(); // Apple.txt
+        assert_eq!(marked_names(&panel), ["Alpha", "Apple.txt"]);
+        panel.home();
+        panel.move_by(1);
+        panel.toggle_mark(); // unmark Alpha
+        assert_eq!(marked_names(&panel), ["Apple.txt"]);
+        // Toggling the last entry keeps the cursor there.
+        panel.end();
+        panel.toggle_mark();
+        assert_eq!(panel.selected().unwrap().name, "zeta.txt");
+        assert_eq!(marked_names(&panel), ["Apple.txt", "zeta.txt"]);
+    }
+
+    #[test]
+    fn marks_survive_refresh_but_not_dir_change() {
+        let tmp = fixture();
+        let mut panel = Panel::new(tmp.path()).unwrap();
+        panel.toggle_hidden().unwrap();
+        panel.move_by(1);
+        panel.toggle_mark(); // .hidden_dir
+        panel.toggle_mark(); // Alpha
+        panel.refresh().unwrap();
+        assert_eq!(marked_names(&panel), [".hidden_dir", "Alpha"]);
+        panel.toggle_hidden().unwrap(); // hidden entries lose their marks
+        assert_eq!(marked_names(&panel), ["Alpha"]);
+        assert_eq!(panel.marked_count(), 1);
+        panel.home();
+        panel.move_by(1);
+        panel.enter().unwrap();
+        assert_eq!(panel.marked_count(), 0);
+        panel.go_parent().unwrap();
+        assert_eq!(panel.marked_count(), 0);
     }
 
     #[cfg(unix)]

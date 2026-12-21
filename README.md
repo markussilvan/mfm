@@ -21,6 +21,7 @@ Both panels start in the current directory unless directories are given.
 | `Enter`, `l`, `→`           | Enter directory                 |
 | `Backspace`, `h`, `←`       | Parent directory                |
 | `Tab`                       | Switch active panel             |
+| `Space`                     | Mark / unmark entry, move down  |
 | `.`                         | Toggle hidden files             |
 | `r`                         | Refresh                         |
 | `:`                         | Command mode                    |
