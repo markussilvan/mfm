@@ -5,7 +5,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cmdline::CmdLine;
-use crate::dialog::{Dialog, Outcome, RenameDialog};
+use crate::dialog::{Dialog, HelpView, Outcome, RenameDialog};
 use crate::entry::EntryKind;
 use crate::ops::{self, DeleteKind, DeleteTarget};
 use crate::panel::Panel;
@@ -110,6 +110,11 @@ impl App {
                 Outcome::Cancel => self.message = Some(Message::Info("Rename cancelled".into())),
                 Outcome::Apply => self.apply_rename_many(&d),
             },
+            Dialog::Help(mut h) => {
+                if h.handle_key(key) == Outcome::Continue {
+                    self.open_dialog(Dialog::Help(h));
+                }
+            }
         }
     }
 
@@ -130,6 +135,7 @@ impl App {
             KeyCode::Delete => self.rm(),
             KeyCode::Char('m') => self.start_rename(),
             KeyCode::Char('M') => self.open_rename_many("*", ""),
+            KeyCode::Char('?') | KeyCode::F(1) => self.open_dialog(Dialog::Help(HelpView::new())),
             _ => self.handle_panel_key(key.code),
         }
     }
@@ -204,6 +210,7 @@ impl App {
             }
             "mkdir" | "md" => self.mkdir(arg),
             "mv" | "rename" => self.mv(arg),
+            "help" | "h" => self.open_dialog(Dialog::Help(HelpView::new())),
             "rename-many" | "mmv" => {
                 // `:mmv [MATCH [TEMPLATE]]` – the template may contain spaces.
                 let (pattern, template) = arg.split_once(' ').unwrap_or((arg, ""));
@@ -728,6 +735,36 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.dialog.is_none());
         assert!(tmp.path().join("a").exists() && tmp.path().join("b").exists());
+    }
+
+    #[test]
+    fn help_opens_and_closes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_in(&tmp);
+        for open in [
+            vec![key(KeyCode::Char('?'))],
+            vec![key(KeyCode::F(1))],
+            ":help\r"
+                .chars()
+                .map(|c| {
+                    key(if c == '\r' {
+                        KeyCode::Enter
+                    } else {
+                        KeyCode::Char(c)
+                    })
+                })
+                .collect(),
+        ] {
+            for k in open {
+                app.handle_key(k);
+            }
+            assert!(matches!(app.dialog, Some(Dialog::Help(_))));
+            app.handle_key(key(KeyCode::Char('j'))); // scrolls, stays open
+            assert_eq!(app.mode, Mode::Dialog);
+            app.handle_key(key(KeyCode::Char('q'))); // closes help, doesn't quit
+            assert_eq!(app.mode, Mode::Normal);
+            assert!(app.dialog.is_none() && !app.quit);
+        }
     }
 
     #[test]

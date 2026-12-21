@@ -13,6 +13,54 @@ pub enum Dialog {
     /// Yes/no before deleting non-empty directories recursively.
     ConfirmDelete(Vec<DeleteTarget>),
     RenameMany(RenameDialog),
+    Help(HelpView),
+}
+
+/// Scroll state of the help overlay.
+#[derive(Debug, Default)]
+pub struct HelpView {
+    pub scroll: usize,
+    /// Visible rows, updated on every render.
+    pub page: usize,
+    /// Total number of help lines.
+    pub len: usize,
+}
+
+impl HelpView {
+    pub fn new() -> Self {
+        Self {
+            scroll: 0,
+            page: 10,
+            len: crate::help::lines().len(),
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
+        let page = self.page.max(1) as isize;
+        let delta = match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::F(1) | KeyCode::Char('q' | '?') => {
+                return Outcome::Cancel;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Outcome::Cancel;
+            }
+            KeyCode::Char('j') | KeyCode::Down => 1,
+            KeyCode::Char('k') | KeyCode::Up => -1,
+            KeyCode::PageDown | KeyCode::Char(' ') => page,
+            KeyCode::PageUp => -page,
+            KeyCode::Char('g') | KeyCode::Home => isize::MIN,
+            KeyCode::Char('G') | KeyCode::End => isize::MAX,
+            _ => 0,
+        };
+        self.scroll_by(delta);
+        Outcome::Continue
+    }
+
+    /// Scroll, keeping the last page filled.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max = self.len.saturating_sub(self.page);
+        self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+    }
 }
 
 /// What the app should do after a dialog handled a key.
@@ -156,6 +204,26 @@ mod tests {
         let sources = names.iter().map(|s| s.to_string()).collect();
         let d = RenameDialog::new(tmp.path().to_path_buf(), sources, "*", "");
         (tmp, d)
+    }
+
+    #[test]
+    fn help_scrolls_and_closes() {
+        let mut h = HelpView::new();
+        h.page = 5;
+        assert!(h.len > 5);
+        h.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(h.scroll, 0);
+        h.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(h.scroll, 1);
+        h.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(h.scroll, h.len - 5);
+        h.handle_key(key(KeyCode::PageDown));
+        assert_eq!(h.scroll, h.len - 5);
+        h.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(h.scroll, 0);
+        assert_eq!(h.handle_key(key(KeyCode::Char('x'))), Outcome::Continue);
+        assert_eq!(h.handle_key(key(KeyCode::Char('?'))), Outcome::Cancel);
+        assert_eq!(h.handle_key(key(KeyCode::Esc)), Outcome::Cancel);
     }
 
     #[test]

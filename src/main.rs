@@ -2,6 +2,7 @@ mod app;
 mod cmdline;
 mod dialog;
 mod entry;
+mod help;
 mod ops;
 mod panel;
 mod rename;

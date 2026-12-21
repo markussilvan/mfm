@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 
 use crate::app::{App, Message, Mode, home_dir};
-use crate::dialog::{Dialog, FIELD_LABELS, RenameDialog};
+use crate::dialog::{Dialog, FIELD_LABELS, HelpView, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
 use crate::ops::{DeleteKind, DeleteTarget};
 use crate::panel::Panel;
@@ -32,6 +32,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     match &mut app.dialog {
         Some(Dialog::ConfirmDelete(targets)) => render_confirm_delete(frame, targets, panels_area),
         Some(Dialog::RenameMany(d)) => render_rename_many(frame, d, panels_area),
+        Some(Dialog::Help(h)) => render_help(frame, h, panels_area),
         None => {}
     }
 }
@@ -105,6 +106,44 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[DeleteTarget], area: Rect
         .padding(ratatui::widgets::Padding::horizontal(1));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// Scrollable help overlay.
+fn render_help(frame: &mut Frame, h: &mut HelpView, area: Rect) {
+    let lines = crate::help::lines();
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let popup = centered(area, content_width + 4, lines.len() as u16 + 3);
+
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::styled(" mfm help ", Style::new().fg(ACCENT).bold()).centered())
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(popup);
+    h.page = inner.height as usize;
+    h.len = lines.len();
+    h.scroll_by(0);
+
+    let more_below = h.scroll + h.page < h.len;
+    let hint = if h.scroll > 0 || more_below {
+        format!(
+            " {}{}j/k scroll · q close ",
+            if h.scroll > 0 { "↑ " } else { "" },
+            if more_below { "↓ " } else { "" }
+        )
+    } else {
+        " q close ".to_string()
+    };
+    block =
+        block.title_bottom(Line::styled(hint, Style::new().fg(Color::DarkGray)).right_aligned());
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((h.scroll as u16, 0)),
+        popup,
+    );
 }
 
 /// The mass-rename dialog: input fields, a live old → new preview and a summary.
@@ -375,6 +414,9 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         Mode::Dialog => match app.dialog {
             Some(Dialog::RenameMany(_)) => {
                 Span::styled(" RENAME ", Style::new().fg(Color::Black).bg(MARK).bold())
+            }
+            Some(Dialog::Help(_)) => {
+                Span::styled(" HELP ", Style::new().fg(Color::Black).bg(ACCENT).bold())
             }
             _ => Span::styled(
                 " CONFIRM ",

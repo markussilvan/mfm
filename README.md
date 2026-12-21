@@ -28,6 +28,7 @@ Both panels start in the current directory unless directories are given.
 | `.`                         | Toggle hidden files             |
 | `r`                         | Refresh                         |
 | `:`                         | Command mode                    |
+| `?`, `F1`                   | Help                            |
 | `q`, `Ctrl-C`               | Quit                            |
 
 ### Commands
@@ -39,6 +40,7 @@ Both panels start in the current directory unless directories are given.
 | `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub` |
 | `:mmv [MATCH [TEMPLATE]]` | Open the rename-many dialog, prefilled (alias `:rename-many`) |
 | `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories ask for confirmation (`y`/`n`) |
+| `:help`, `:h` | Show the help view                                            |
 | `:q`, `:quit`  | Quit                                                          |
 
 In command mode `←`/`→`, `Home`/`End` (`Ctrl-A`/`Ctrl-E`) move the cursor,
