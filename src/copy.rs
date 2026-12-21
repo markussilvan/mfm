@@ -61,6 +61,9 @@ pub struct Report {
     pub skipped: usize,
     pub errors: Vec<String>,
     pub cancelled: bool,
+    /// Sources of the files and symlinks that were copied (used by moves to
+    /// delete exactly what made it to the target).
+    pub copied: Vec<PathBuf>,
 }
 
 /// Refuse copies into the source directory itself, or of a directory into
@@ -230,6 +233,7 @@ pub fn execute(
                 if item.kind != ItemKind::Dir {
                     report.files += 1;
                     report.bytes += item.size;
+                    report.copied.push(item.src.clone());
                     state.files_done += 1;
                 }
             }
@@ -258,6 +262,107 @@ pub fn execute(
     }
     state.current.clear();
     progress(&state);
+    report
+}
+
+/// Move `sources` into `target_dir`. Each source is renamed when possible
+/// (instant on the same file system). If the destination already exists (a
+/// directory to merge into) or is on another file system, its files are
+/// copied and the copied originals deleted; skipped or failed files stay.
+pub fn move_all(
+    sources: &[PathBuf],
+    target_dir: &Path,
+    plan: &CopyPlan,
+    policy: Policy,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&Progress),
+) -> Report {
+    let mut report = Report {
+        errors: plan.problems.clone(),
+        ..Report::default()
+    };
+    let mut state = Progress {
+        files_total: plan.total_files,
+        bytes_total: plan.total_bytes,
+        ..Progress::default()
+    };
+    for src in sources {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            break;
+        }
+        // Problems found while scanning (e.g. type mismatches) leave no items.
+        let items: Vec<CopyItem> = plan
+            .items
+            .iter()
+            .filter(|i| i.src.starts_with(src))
+            .cloned()
+            .collect();
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        if items.is_empty() {
+            continue;
+        }
+        let files = items.iter().filter(|i| i.kind != ItemKind::Dir).count();
+        let bytes: u64 = items.iter().map(|i| i.size).sum();
+
+        let dst = target_dir.join(name);
+        if fs::symlink_metadata(&dst).is_err() {
+            state.current = display_name(src);
+            progress(&state);
+            match fs::rename(src, &dst) {
+                Ok(()) => {
+                    report.files += files;
+                    report.bytes += bytes;
+                    state.files_done += files;
+                    state.bytes_done += bytes;
+                    progress(&state);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {} // copy instead
+                Err(e) => {
+                    report.errors.push(format!("{}: {e}", display_name(src)));
+                    continue;
+                }
+            }
+        }
+
+        let sub = CopyPlan {
+            total_files: files,
+            total_bytes: bytes,
+            conflicts: plan.conflicts.clone(),
+            problems: Vec::new(),
+            items,
+        };
+        let base = state.clone();
+        let r = execute(&sub, policy, cancel, |p| {
+            let mut s = base.clone();
+            s.files_done += p.files_done;
+            s.bytes_done += p.bytes_done;
+            s.current.clone_from(&p.current);
+            progress(&s);
+        });
+        state.files_done += r.files;
+        state.bytes_done += r.bytes;
+        for path in &r.copied {
+            if let Err(e) = fs::remove_file(path) {
+                report.errors.push(format!("{}: {e}", display_name(path)));
+            }
+        }
+        // Remove source directories that are now empty (deepest first).
+        for item in sub.items.iter().rev().filter(|i| i.kind == ItemKind::Dir) {
+            let _ = fs::remove_dir(&item.src);
+        }
+        report.files += r.files;
+        report.bytes += r.bytes;
+        report.skipped += r.skipped;
+        report.errors.extend(r.errors);
+        if r.cancelled {
+            report.cancelled = true;
+            break;
+        }
+    }
     report
 }
 
@@ -493,6 +598,46 @@ mod tests {
 
         let report = execute(&plan, Policy::Skip, &AtomicBool::new(true), |_| {});
         assert!(report.cancelled && report.files == 0);
+    }
+
+    fn run_move(sources: &[PathBuf], target: &Path, policy: Policy) -> Report {
+        let plan = scan(sources, target);
+        move_all(
+            sources,
+            target,
+            &plan,
+            policy,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn move_renames_and_merges() {
+        let (_tmp, src, dst) = fixture();
+        let report = run_move(&[src.join("a.txt"), src.join("tree")], &dst, Policy::Skip);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.files, 3);
+        assert!(!src.join("a.txt").exists() && !src.join("tree").exists());
+        assert_eq!(fs::read_to_string(dst.join("tree/b.txt")).unwrap(), "B");
+
+        // Moving into an existing directory merges; skipped files stay behind.
+        fs::create_dir_all(src.join("tree/sub")).unwrap();
+        fs::write(src.join("tree/b.txt"), "B2").unwrap();
+        fs::write(src.join("tree/new.txt"), "N").unwrap();
+        fs::write(src.join("tree/sub/c.txt"), "C2").unwrap();
+        let report = run_move(&[src.join("tree")], &dst, Policy::Skip);
+        assert_eq!((report.files, report.skipped), (1, 2));
+        assert_eq!(fs::read_to_string(dst.join("tree/new.txt")).unwrap(), "N");
+        assert_eq!(fs::read_to_string(dst.join("tree/b.txt")).unwrap(), "B");
+        assert!(!src.join("tree/new.txt").exists());
+        assert!(src.join("tree/b.txt").exists() && src.join("tree/sub/c.txt").exists());
+
+        let report = run_move(&[src.join("tree")], &dst, Policy::Overwrite);
+        assert_eq!((report.files, report.skipped), (2, 0));
+        assert_eq!(fs::read_to_string(dst.join("tree/b.txt")).unwrap(), "B2");
+        assert!(!src.join("tree").exists()); // emptied directories are removed
+        assert!(no_temp_files(&dst));
     }
 
     #[test]

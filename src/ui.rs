@@ -30,12 +30,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_panel(frame, panel, area, i == active);
     }
     render_status(frame, app, status_area);
+    let verb = app.job.as_ref().map_or("Copy", |j| j.kind.verb());
     match &mut app.dialog {
         Some(Dialog::ConfirmDelete(targets)) => render_confirm_delete(frame, targets, panels_area),
         Some(Dialog::RenameMany(d)) => render_rename_many(frame, d, panels_area),
         Some(Dialog::Help(h)) => render_help(frame, h, panels_area),
         Some(Dialog::CopyConflicts { conflicts, target }) => {
-            render_copy_conflicts(frame, conflicts, target, panels_area)
+            render_copy_conflicts(frame, verb, conflicts, target, panels_area)
         }
         None => {}
     }
@@ -113,7 +114,13 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[DeleteTarget], area: Rect
 }
 
 /// Asks what to do with files that already exist in the copy target.
-fn render_copy_conflicts(frame: &mut Frame, conflicts: &[String], target: &str, area: Rect) {
+fn render_copy_conflicts(
+    frame: &mut Frame,
+    verb: &str,
+    conflicts: &[String],
+    target: &str,
+    area: Rect,
+) {
     const MAX_LISTED: usize = 8;
     let key = Style::new().fg(MARK).bold();
     let mut lines = vec![Line::from(if conflicts.len() == 1 {
@@ -147,7 +154,13 @@ fn render_copy_conflicts(frame: &mut Frame, conflicts: &[String], target: &str, 
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(MARK))
-        .title(Line::styled(" Copy: files exist ", Style::new().fg(MARK).bold()).centered())
+        .title(
+            Line::styled(
+                format!(" {verb}: files exist "),
+                Style::new().fg(MARK).bold(),
+            )
+            .centered(),
+        )
         .padding(ratatui::widgets::Padding::horizontal(1));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);
@@ -487,6 +500,7 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let panel = app.active_panel();
+    let verb = app.job.as_ref().map_or("Copy", |j| j.kind.verb());
     let mode = match app.mode {
         Mode::Dialog => match app.dialog {
             Some(Dialog::RenameMany(_)) => {
@@ -495,16 +509,17 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             Some(Dialog::Help(_)) => {
                 Span::styled(" HELP ", Style::new().fg(Color::Black).bg(ACCENT).bold())
             }
-            Some(Dialog::CopyConflicts { .. }) => {
-                Span::styled(" COPY ", Style::new().fg(Color::Black).bg(MARK).bold())
-            }
+            Some(Dialog::CopyConflicts { .. }) => Span::styled(
+                format!(" {} ", verb.to_uppercase()),
+                Style::new().fg(Color::Black).bg(MARK).bold(),
+            ),
             _ => Span::styled(
                 " CONFIRM ",
                 Style::new().fg(Color::Black).bg(Color::Red).bold(),
             ),
         },
         _ if app.job.is_some() => Span::styled(
-            " COPY ",
+            format!(" {} ", verb.to_uppercase()),
             Style::new().fg(Color::Black).bg(Color::Green).bold(),
         ),
         _ => Span::styled(" NORMAL ", Style::new().fg(Color::Black).bg(ACCENT).bold()),

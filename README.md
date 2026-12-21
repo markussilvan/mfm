@@ -26,7 +26,7 @@ Both panels start in the current directory unless directories are given.
 | `d`                         | Delete: opens `:rm`, Enter confirms |
 | `c`                         | Copy: opens `:cp `              |
 | `Esc`                       | Cancel a running copy           |
-| `m`                         | Rename: opens `:mv `            |
+| `m`                         | Move/rename: opens `:mv `       |
 | `M`                         | Rename many (dialog)            |
 | `.`                         | Toggle hidden files             |
 | `r`                         | Refresh                         |
@@ -41,6 +41,7 @@ Both panels start in the current directory unless directories are given.
 | `:cd [path]`   | Change the active panel's directory (`~` and relative paths ok) |
 | `:cp [PATTERN…] [-t DIR]` | Copy entries (alias `:copy`), see below                  |
 | `:mkdir <name>` | Create a directory in the active panel's directory          |
+| `:mv`          | Move the marked entries, or the selected one, to the other panel's directory (in the background like `:cp`, same conflict dialog) |
 | `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub` |
 | `:mmv [MATCH [TEMPLATE]]` | Open the rename-many dialog, prefilled (alias `:rename-many`) |
 | `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories ask for confirmation (`y`/`n`) |

@@ -9,7 +9,7 @@ use crate::cmdline::{CmdLine, split_args};
 use crate::copy::{self, Report};
 use crate::dialog::{Dialog, HelpView, Outcome, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
-use crate::job::{CopyJob, Decision, JobEvent};
+use crate::job::{CopyJob, Decision, JobEvent, JobKind};
 use crate::ops::{self, DeleteKind, DeleteTarget};
 use crate::panel::Panel;
 use crate::rename::{self, Glob};
@@ -411,15 +411,19 @@ impl App {
         copy::check_sources(&sources, &target)?;
         let target = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
         let source_dir = self.active_panel().cwd.clone();
-        self.job = Some(CopyJob::start(sources, source_dir, target));
+        self.job = Some(CopyJob::start(JobKind::Copy, sources, source_dir, target));
         Ok(())
     }
 
     fn finish_copy(&mut self, job: &CopyJob, report: &Report) {
         self.reload_panels();
         let files = plural(report.files, "file");
+        let (verb, done) = match job.kind {
+            JobKind::Copy => ("Copy", "Copied"),
+            JobKind::Move => ("Move", "Moved"),
+        };
         self.message = Some(if report.cancelled {
-            Message::Info(format!("Copy cancelled after {files}"))
+            Message::Info(format!("{verb} cancelled after {files}"))
         } else if report.errors.is_empty() {
             for panel in &mut self.panels {
                 if panel.cwd == job.source_dir {
@@ -432,7 +436,7 @@ impl App {
                 String::new()
             };
             Message::Info(format!(
-                "Copied {files} ({}) to {}{skipped}",
+                "{done} {files} ({}) to {}{skipped}",
                 format_size(report.bytes),
                 ui::display_path(&job.target)
             ))
@@ -440,7 +444,7 @@ impl App {
             let shown: Vec<&str> = report.errors.iter().take(3).map(String::as_str).collect();
             let more = if report.errors.len() > 3 { "; …" } else { "" };
             Message::Error(format!(
-                "Copied {files}, {} failed: {}{more}",
+                "{done} {files}, {} failed: {}{more}",
                 report.errors.len(),
                 shown.join("; ")
             ))
@@ -490,13 +494,32 @@ impl App {
         if self.busy() {
             return;
         }
-        match self.rename_source() {
-            Ok(_) => {
-                self.cmdline.set("mv ");
-                self.mode = Mode::Command;
-            }
-            Err(e) => self.message = Some(Message::Error(e)),
+        // `mv <name>` renames one entry; plain `mv` moves any number of them.
+        if self.active_panel().targets().is_empty() {
+            self.message = Some(Message::Error("Nothing to rename or move".into()));
+        } else {
+            self.cmdline.set("mv ");
+            self.mode = Mode::Command;
         }
+    }
+
+    /// `:mv` without arguments – move the marked or selected entries to the
+    /// other panel's directory, in the background like `:cp`.
+    fn start_move(&mut self) -> std::result::Result<(), String> {
+        let sources: Vec<PathBuf> = self
+            .active_panel()
+            .targets()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if sources.is_empty() {
+            return Err("nothing to move".into());
+        }
+        let target = self.panels[1 - self.active].cwd.clone();
+        copy::check_sources(&sources, &target)?;
+        let source_dir = self.active_panel().cwd.clone();
+        self.job = Some(CopyJob::start(JobKind::Move, sources, source_dir, target));
+        Ok(())
     }
 
     /// `:mv <new name>` – rename the marked/selected entry. The new name is
@@ -506,7 +529,9 @@ impl App {
             return;
         }
         if arg.is_empty() {
-            self.message = Some(Message::Error("Usage: mv <new name>".into()));
+            if let Err(e) = self.start_move() {
+                self.message = Some(Message::Error(format!("mv: {e}")));
+            }
             return;
         }
         let (from, name) = match self.rename_source() {
@@ -1186,6 +1211,59 @@ mod tests {
         assert!(tmp.path().join("f").exists()); // nothing deleted yet
         app.handle_key(key(KeyCode::Enter));
         assert!(!tmp.path().join("f").exists());
+    }
+
+    #[test]
+    fn mv_without_args_moves_to_other_panel() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        // Cursor entry.
+        select(&mut app, "dir");
+        type_command(&mut app, "mv");
+        assert!(matches!(&app.job, Some(j) if j.kind == JobKind::Move));
+        wait_done(&mut app);
+        assert!(!src.join("dir").exists());
+        assert!(dst.join("dir/inner.txt").exists());
+        assert!(matches!(&app.message, Some(Message::Info(m)) if m.starts_with("Moved 1 file")));
+        assert!(!app.panels[0].entries.iter().any(|e| e.name == "dir"));
+
+        // Marked entries, via `m` + Enter (plain `mv`).
+        for n in ["a.txt", "c.log"] {
+            select(&mut app, n);
+            app.handle_key(key(KeyCode::Char(' ')));
+        }
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.cmdline.text(), "mv ");
+        app.handle_key(key(KeyCode::Enter));
+        wait_done(&mut app);
+        assert_eq!(listing(&src), ["b.txt"]);
+        assert_eq!(listing(&dst), ["a.txt", "c.log", "dir"]);
+    }
+
+    #[test]
+    fn mv_conflicts_and_same_dir() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        std::fs::write(dst.join("a.txt"), "old").unwrap();
+        select(&mut app, "a.txt");
+        type_command(&mut app, "mv");
+        wait_for(&mut app, |a| a.dialog.is_some());
+        app.handle_key(key(KeyCode::Char('s')));
+        wait_done(&mut app);
+        assert!(src.join("a.txt").exists()); // skipped, so not moved
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+
+        type_command(&mut app, "mv");
+        wait_for(&mut app, |a| a.dialog.is_some());
+        app.handle_key(key(KeyCode::Char('o')));
+        wait_done(&mut app);
+        assert!(!src.join("a.txt").exists());
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "a.txt");
+
+        // Both panels in the same directory.
+        app.panels[1].change_dir(&src, None).unwrap();
+        select(&mut app, "b.txt");
+        type_command(&mut app, "mv");
+        assert!(app.job.is_none());
+        assert!(matches!(&app.message, Some(Message::Error(m)) if m.contains("same directory")));
     }
 
     #[test]

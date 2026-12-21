@@ -24,6 +24,21 @@ pub enum JobEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    Copy,
+    Move,
+}
+
+impl JobKind {
+    pub fn verb(self) -> &'static str {
+        match self {
+            JobKind::Copy => "Copy",
+            JobKind::Move => "Move",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Overwrite,
     Skip,
@@ -32,6 +47,7 @@ pub enum Decision {
 
 #[derive(Debug)]
 pub struct CopyJob {
+    pub kind: JobKind,
     events: Receiver<JobEvent>,
     decisions: Sender<Decision>,
     cancel: Arc<AtomicBool>,
@@ -45,7 +61,12 @@ pub struct CopyJob {
 }
 
 impl CopyJob {
-    pub fn start(sources: Vec<PathBuf>, source_dir: PathBuf, target: PathBuf) -> Self {
+    pub fn start(
+        kind: JobKind,
+        sources: Vec<PathBuf>,
+        source_dir: PathBuf,
+        target: PathBuf,
+    ) -> Self {
         let (event_tx, events) = mpsc::channel();
         let (decisions, decision_rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -53,6 +74,7 @@ impl CopyJob {
         let worker_target = target.clone();
         thread::spawn(move || {
             let report = run(
+                kind,
                 &sources,
                 &worker_target,
                 &worker_cancel,
@@ -63,6 +85,7 @@ impl CopyJob {
             let _ = event_tx.send(JobEvent::Done(report));
         });
         Self {
+            kind,
             events,
             decisions,
             cancel,
@@ -113,6 +136,7 @@ impl CopyJob {
 }
 
 fn run(
+    kind: JobKind,
     sources: &[PathBuf],
     target: &std::path::Path,
     cancel: &AtomicBool,
@@ -139,13 +163,17 @@ fn run(
     };
 
     let mut last: Option<Instant> = None;
-    copy::execute(&plan, policy, cancel, |p| {
+    let progress = |p: &Progress| {
         // Throttle, but always send the final update.
         if last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) || p.files_done == p.files_total {
             last = Some(Instant::now());
             let _ = events.send(JobEvent::Progress(p.clone()));
         }
-    })
+    };
+    match kind {
+        JobKind::Copy => copy::execute(&plan, policy, cancel, progress),
+        JobKind::Move => copy::move_all(sources, target, &plan, policy, cancel, progress),
+    }
 }
 
 #[cfg(test)]
@@ -179,18 +207,18 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
         fs::write(src.join("f"), "new").unwrap();
 
-        let mut job = CopyJob::start(vec![src.join("f")], src.clone(), dst.clone());
+        let mut job = CopyJob::start(JobKind::Copy, vec![src.join("f")], src.clone(), dst.clone());
         let report = finish(&mut job, Decision::Cancel);
         assert_eq!(report.files, 1);
         assert!(job.progress.is_some());
 
         fs::write(dst.join("f"), "old").unwrap();
-        let mut job = CopyJob::start(vec![src.join("f")], src.clone(), dst.clone());
+        let mut job = CopyJob::start(JobKind::Copy, vec![src.join("f")], src.clone(), dst.clone());
         let report = finish(&mut job, Decision::Cancel);
         assert!(report.cancelled);
         assert_eq!(fs::read_to_string(dst.join("f")).unwrap(), "old");
 
-        let mut job = CopyJob::start(vec![src.join("f")], src.clone(), dst.clone());
+        let mut job = CopyJob::start(JobKind::Copy, vec![src.join("f")], src.clone(), dst.clone());
         let report = finish(&mut job, Decision::Overwrite);
         assert_eq!(report.files, 1);
         assert_eq!(fs::read_to_string(dst.join("f")).unwrap(), "new");

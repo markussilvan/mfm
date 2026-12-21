@@ -19,7 +19,10 @@ const KEYS: &[(&str, &str)] = &[
     ("Backspace h ←", "Parent directory"),
     ("Tab", "Switch active panel"),
     ("Space", "Mark / unmark entry and move down"),
-    ("m", "Rename the entry (opens :mv )"),
+    (
+        "m",
+        "Move/rename (opens :mv ); Enter alone moves to the other panel",
+    ),
     ("M", "Rename many entries (dialog)"),
     ("Delete", "Delete (same as :rm)"),
     ("d", "Delete: opens :rm, Enter confirms"),
@@ -44,6 +47,10 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         ":mkdir <name>",
         "Create a directory in the active panel (:md)",
+    ),
+    (
+        ":mv",
+        "Move marked or selected entries to the other panel (asks on conflicts)",
     ),
     (
         ":mv <name>",
