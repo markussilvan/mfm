@@ -22,11 +22,10 @@ Both panels start in the current directory unless directories are given.
 | `Backspace`, `h`, `←`       | Parent directory                |
 | `Tab`                       | Switch active panel             |
 | `Space`                     | Mark / unmark entry, move down  |
-| `Delete`                    | Same as `:rm`                   |
-| `d`                         | Delete: opens `:rm`, Enter confirms |
-| `c`                         | Copy: opens `:cp `              |
+| `c`                         | Copy to the other panel (`:cp`) |
+| `m`                         | Move to the other panel (`:mv`) |
+| `d`, `Delete`               | Delete (`:rm`)                  |
 | `Esc`                       | Cancel a running copy           |
-| `m`                         | Move/rename: opens `:mv `       |
 | `M`                         | Rename many (dialog)            |
 | `.`                         | Toggle hidden files             |
 | `r`                         | Refresh                         |
@@ -54,7 +53,7 @@ cancels, and `Backspace` on an empty line returns to normal mode.
 
 ### Copying
 
-`:cp [PATTERN…] [-t DIR]` (or `:copy`; `c` opens `:cp `) copies in the
+`:cp [PATTERN…] [-t DIR]` (or `:copy`; `c` runs plain `:cp`) copies in the
 background while you keep browsing:
 
 - **What:** the marked entries, or the entry under the cursor if nothing is

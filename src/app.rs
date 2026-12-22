@@ -225,22 +225,16 @@ impl App {
                     self.message = Some(Message::Info("Cancelling copy…".into()));
                 }
             }
-            KeyCode::Char('c') => {
-                self.cmdline.set("cp ");
-                self.mode = Mode::Command;
-            }
-            KeyCode::Char('d') => {
-                // Prefilled, so Enter confirms; Delete deletes immediately.
-                self.cmdline.set("rm");
-                self.mode = Mode::Command;
-            }
+            // Shortcuts act right away: the marked or selected entries are
+            // the source, the other panel's directory the target.
+            KeyCode::Char('c') => self.execute("cp"),
+            KeyCode::Char('d') | KeyCode::Delete => self.rm(),
+            KeyCode::Char('m') => self.execute("mv"),
             KeyCode::Char(':') => {
                 self.mode = Mode::Command;
                 self.cmdline.clear();
             }
             KeyCode::Tab | KeyCode::BackTab => self.active = 1 - self.active,
-            KeyCode::Delete => self.rm(),
-            KeyCode::Char('m') => self.start_rename(),
             KeyCode::Char('M') => self.open_rename_many("*", ""),
             KeyCode::Char('?') | KeyCode::F(1) => self.open_dialog(Dialog::Help(HelpView::new())),
             _ => self.handle_panel_key(key.code),
@@ -485,21 +479,6 @@ impl App {
                 "mv renames a single entry, but {} are marked",
                 many.len()
             )),
-        }
-    }
-
-    /// `m` – open the command line prefilled with `mv `. Reports right away
-    /// if there is no single entry to rename.
-    fn start_rename(&mut self) {
-        if self.busy() {
-            return;
-        }
-        // `mv <name>` renames one entry; plain `mv` moves any number of them.
-        if self.active_panel().targets().is_empty() {
-            self.message = Some(Message::Error("Nothing to rename or move".into()));
-        } else {
-            self.cmdline.set("mv ");
-            self.mode = Mode::Command;
         }
     }
 
@@ -893,23 +872,21 @@ mod tests {
     }
 
     #[test]
-    fn m_key_prefills_rename() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("file.txt"), "").unwrap();
-        let mut app = app_in(&tmp);
-        app.handle_key(key(KeyCode::Char('m'))); // on ".."
-        assert_eq!(app.mode, Mode::Normal);
-        assert!(matches!(app.message, Some(Message::Error(_))));
-
-        select(&mut app, "file.txt");
+    fn m_key_moves_to_other_panel() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        select(&mut app, "a.txt");
         app.handle_key(key(KeyCode::Char('m')));
-        assert_eq!(app.mode, Mode::Command);
-        assert_eq!(app.cmdline.text(), "mv ");
-        for c in "file2.txt".chars() {
-            app.handle_key(key(KeyCode::Char(c)));
-        }
-        app.handle_key(key(KeyCode::Enter));
-        assert!(tmp.path().join("file2.txt").exists());
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(matches!(&app.job, Some(j) if j.kind == JobKind::Move));
+        wait_done(&mut app);
+        assert!(!src.join("a.txt").exists());
+        assert!(dst.join("a.txt").exists());
+
+        // On "..": nothing to move.
+        app.active_panel_mut().state.select(Some(0));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(app.job.is_none());
+        assert!(matches!(app.message, Some(Message::Error(_))));
     }
 
     fn rename_dialog(app: &App) -> &RenameDialog {
@@ -1200,17 +1177,22 @@ mod tests {
     }
 
     #[test]
-    fn d_key_prefills_rm_and_enter_deletes() {
+    fn d_key_deletes_immediately() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("f"), "").unwrap();
+        std::fs::create_dir(tmp.path().join("full")).unwrap();
+        std::fs::write(tmp.path().join("full/x"), "").unwrap();
         let mut app = app_in(&tmp);
         select(&mut app, "f");
         app.handle_key(key(KeyCode::Char('d')));
-        assert_eq!(app.mode, Mode::Command);
-        assert_eq!(app.cmdline.text(), "rm");
-        assert!(tmp.path().join("f").exists()); // nothing deleted yet
-        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
         assert!(!tmp.path().join("f").exists());
+
+        // Non-empty directories still ask first.
+        select(&mut app, "full");
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.dialog, Some(Dialog::ConfirmDelete(_))));
+        assert!(tmp.path().join("full/x").exists());
     }
 
     #[test]
@@ -1226,14 +1208,12 @@ mod tests {
         assert!(matches!(&app.message, Some(Message::Info(m)) if m.starts_with("Moved 1 file")));
         assert!(!app.panels[0].entries.iter().any(|e| e.name == "dir"));
 
-        // Marked entries, via `m` + Enter (plain `mv`).
+        // Marked entries, via the `m` shortcut.
         for n in ["a.txt", "c.log"] {
             select(&mut app, n);
             app.handle_key(key(KeyCode::Char(' ')));
         }
         app.handle_key(key(KeyCode::Char('m')));
-        assert_eq!(app.cmdline.text(), "mv ");
-        app.handle_key(key(KeyCode::Enter));
         wait_done(&mut app);
         assert_eq!(listing(&src), ["b.txt"]);
         assert_eq!(listing(&dst), ["a.txt", "c.log", "dir"]);
@@ -1267,12 +1247,19 @@ mod tests {
     }
 
     #[test]
-    fn c_key_prefills_cp() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = app_in(&tmp);
+    fn c_key_copies_marked_to_other_panel() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        for n in ["a.txt", "b.txt"] {
+            select(&mut app, n);
+            app.handle_key(key(KeyCode::Char(' ')));
+        }
         app.handle_key(key(KeyCode::Char('c')));
-        assert_eq!(app.mode, Mode::Command);
-        assert_eq!(app.cmdline.text(), "cp ");
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(matches!(&app.job, Some(j) if j.kind == JobKind::Copy));
+        wait_done(&mut app);
+        assert_eq!(listing(&dst), ["a.txt", "b.txt"]);
+        assert!(src.join("a.txt").exists());
+        assert_eq!(app.panels[0].marked_count(), 0);
     }
 
     #[test]
