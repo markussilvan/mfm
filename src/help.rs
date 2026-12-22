@@ -9,6 +9,7 @@ const INTRO: &[&str] = &[
     "on its own; the active panel (highlighted) is the source for operations and",
     "the other one is the target. Mark several entries with Space to act on all",
     "of them at once; with nothing marked, commands act on the entry under the cursor.",
+    "Startup directories can be set in ~/.mfm-config.json (see the README).",
 ];
 
 const KEYS: &[(&str, &str)] = &[

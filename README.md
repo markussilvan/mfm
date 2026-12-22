@@ -9,7 +9,38 @@ Midnight Commander, written in Rust with [Ratatui](https://ratatui.rs).
 cargo run -- [LEFT_DIR] [RIGHT_DIR]
 ```
 
-Both panels start in the current directory unless directories are given.
+Both panels start in the current directory unless directories are given on
+the command line or in the configuration file.
+
+## Configuration
+
+mfm reads an optional JSON file. It uses the first of these that exists:
+
+1. `~/.mfm-config.json`
+2. `$XDG_CONFIG_HOME/mfm-config.json` (if the variable is set to an absolute path)
+3. `~/.config/mfm-config.json`
+
+Every setting is optional:
+
+```json
+{
+  "left_dir": "~/work",
+  "right_dir": "/tmp"
+}
+```
+
+| Setting     | Meaning                                  |
+|-------------|------------------------------------------|
+| `left_dir`  | Directory the left panel opens at startup  |
+| `right_dir` | Directory the right panel opens at startup |
+
+- `~` means your home directory, and other relative paths are relative to the
+  directory mfm is started in.
+- Directories given on the command line take precedence.
+- A configured directory that doesn't exist is reported in the status line,
+  and the panel opens in the current directory instead.
+- Invalid JSON or an unknown setting stops mfm with an error, so typos don't go
+  unnoticed.
 
 ## Keys
 
