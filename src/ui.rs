@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 
 use crate::app::{App, Message, Mode, home_dir};
-use crate::dialog::{Dialog, FIELD_LABELS, HelpView, RenameDialog};
+use crate::dialog::{Confirm, Dialog, FIELD_LABELS, HelpView, Pending, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
 use crate::job::CopyJob;
 use crate::ops::{DeleteKind, DeleteTarget};
@@ -33,6 +33,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let verb = app.job.as_ref().map_or("Copy", |j| j.kind.verb());
     match &mut app.dialog {
         Some(Dialog::ConfirmDelete(targets)) => render_confirm_delete(frame, targets, panels_area),
+        Some(Dialog::Confirm(c)) => {
+            let source_dir = app.panels[app.active].cwd.clone();
+            render_confirm(frame, c, &source_dir, panels_area);
+        }
         Some(Dialog::RenameMany(d)) => render_rename_many(frame, d, panels_area),
         Some(Dialog::Help(h)) => render_help(frame, h, panels_area),
         Some(Dialog::CopyConflicts { conflicts, target }) => {
@@ -108,6 +112,97 @@ fn render_confirm_delete(frame: &mut Frame, targets: &[DeleteTarget], area: Rect
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(Color::Red))
         .title(Line::styled(" Delete ", warn).centered())
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// OK/Cancel dialog for the `c`, `m`, `d` and Delete shortcuts.
+fn render_confirm(frame: &mut Frame, c: &Confirm, source_dir: &Path, area: Rect) {
+    const MAX_LISTED: usize = 8;
+    let warn = Style::new().fg(Color::Red).bold();
+    let label = Style::new().fg(Color::DarkGray);
+    let (color, target, recursive) = match &c.pending {
+        Pending::Job { target, .. } => (ACCENT, Some(target.as_path()), Vec::new()),
+        Pending::Delete(targets) => (
+            Color::Red,
+            None,
+            targets
+                .iter()
+                .map(|t| t.kind == DeleteKind::Recursive)
+                .collect(),
+        ),
+    };
+
+    let what = if c.names.len() == 1 {
+        "1 entry".to_string()
+    } else {
+        format!("{} entries", c.names.len())
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(format!("{} ", c.title()), Style::new().bold()),
+            Span::raw(what),
+        ]),
+        Line::from(vec![
+            Span::styled("from ", label),
+            Span::raw(display_path(source_dir)),
+        ]),
+    ];
+    for (i, name) in c.names.iter().enumerate().take(MAX_LISTED) {
+        let style = if name.ends_with('/') {
+            Style::new().fg(Color::Blue).bold()
+        } else {
+            Style::new()
+        };
+        let mut spans = vec![Span::raw("  "), Span::styled(name.clone(), style)];
+        if recursive.get(i) == Some(&true) {
+            spans.push(Span::styled("  not empty", warn));
+        }
+        lines.push(Line::from(spans));
+    }
+    if c.names.len() > MAX_LISTED {
+        lines.push(Line::from(format!(
+            "  … and {} more",
+            c.names.len() - MAX_LISTED
+        )));
+    }
+    if let Some(target) = target {
+        lines.push(Line::from(vec![
+            Span::styled("to   ", label),
+            Span::raw(display_path(target)),
+        ]));
+    }
+    if recursive.contains(&true) {
+        lines.push(Line::from(""));
+        lines.push(Line::styled(
+            "Non-empty directories are deleted with everything in them.",
+            warn,
+        ));
+    }
+    lines.push(Line::from(""));
+    let button = |text: &'static str, selected: bool| {
+        if selected {
+            Span::styled(text, Style::new().fg(Color::Black).bg(color).bold())
+        } else {
+            Span::raw(text)
+        }
+    };
+    lines.push(
+        Line::from(vec![
+            button("[ OK ]", c.ok),
+            Span::raw("   "),
+            button("[ Cancel ]", !c.ok),
+        ])
+        .centered(),
+    );
+
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let popup = centered(area, (content_width + 4).max(30), lines.len() as u16 + 2);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(color))
+        .title(Line::styled(format!(" {} ", c.title()), Style::new().fg(color).bold()).centered())
         .padding(ratatui::widgets::Padding::horizontal(1));
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(block), popup);

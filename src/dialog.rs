@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::cmdline::CmdLine;
+use crate::job::JobKind;
 use crate::ops::DeleteTarget;
 use crate::rename::{self, Glob, RenamePlan, Template};
 
@@ -12,6 +13,8 @@ use crate::rename::{self, Glob, RenamePlan, Template};
 pub enum Dialog {
     /// Yes/no before deleting non-empty directories recursively.
     ConfirmDelete(Vec<DeleteTarget>),
+    /// OK/Cancel before a shortcut (`c`, `m`, `d`, Delete) runs.
+    Confirm(Confirm),
     RenameMany(RenameDialog),
     Help(HelpView),
     /// Files that already exist in the copy target (relative to `target`).
@@ -19,6 +22,68 @@ pub enum Dialog {
         conflicts: Vec<String>,
         target: String,
     },
+}
+
+/// What a confirmed shortcut does.
+#[derive(Debug)]
+pub enum Pending {
+    /// Copy or move `sources` from `source_dir` into `target`.
+    Job {
+        kind: JobKind,
+        sources: Vec<PathBuf>,
+        source_dir: PathBuf,
+        target: PathBuf,
+    },
+    Delete(Vec<DeleteTarget>),
+}
+
+/// OK/Cancel dialog showing a shortcut's action, sources and target.
+#[derive(Debug)]
+pub struct Confirm {
+    pub pending: Pending,
+    /// Source names as shown, directories with a trailing `/`.
+    pub names: Vec<String>,
+    /// Whether the OK button is selected. Cancel is the default, so a stray
+    /// Enter never runs anything.
+    pub ok: bool,
+}
+
+impl Confirm {
+    pub fn new(pending: Pending, names: Vec<String>) -> Self {
+        Self {
+            pending,
+            names,
+            ok: false,
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match &self.pending {
+            Pending::Job { kind, .. } => kind.verb(),
+            Pending::Delete(_) => "Delete",
+        }
+    }
+
+    /// Enter presses the selected button; arrows, Tab and h/l switch buttons;
+    /// y/o mean OK and n/c/q/Esc Cancel.
+    pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
+        match key.code {
+            KeyCode::Enter if self.ok => Outcome::Apply,
+            KeyCode::Enter => Outcome::Cancel,
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Char('h' | 'l') => {
+                self.ok = !self.ok;
+                Outcome::Continue
+            }
+            KeyCode::Char('y' | 'Y' | 'o' | 'O') => Outcome::Apply,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Outcome::Cancel,
+            KeyCode::Char('n' | 'N' | 'c' | 'C' | 'q') | KeyCode::Esc => Outcome::Cancel,
+            _ => Outcome::Continue,
+        }
+    }
 }
 
 /// Scroll state of the help overlay.

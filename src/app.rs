@@ -7,7 +7,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 
 use crate::cmdline::{CmdLine, split_args};
 use crate::copy::{self, Report};
-use crate::dialog::{Dialog, HelpView, Outcome, RenameDialog};
+use crate::dialog::{Confirm, Dialog, HelpView, Outcome, Pending, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
 use crate::job::{CopyJob, Decision, JobEvent, JobKind};
 use crate::ops::{self, DeleteKind, DeleteTarget};
@@ -185,6 +185,13 @@ impl App {
                 }
                 _ => self.open_dialog(Dialog::ConfirmDelete(targets)),
             },
+            Dialog::Confirm(mut c) => match c.handle_key(key) {
+                Outcome::Continue => self.open_dialog(Dialog::Confirm(c)),
+                Outcome::Cancel => {
+                    self.message = Some(Message::Info(format!("{} cancelled", c.title())));
+                }
+                Outcome::Apply => self.run_pending(c.pending),
+            },
             Dialog::RenameMany(mut d) => match d.handle_key(key) {
                 Outcome::Continue => self.open_dialog(Dialog::RenameMany(d)),
                 Outcome::Cancel => self.message = Some(Message::Info("Rename cancelled".into())),
@@ -225,11 +232,11 @@ impl App {
                     self.message = Some(Message::Info("Cancelling copy…".into()));
                 }
             }
-            // Shortcuts act right away: the marked or selected entries are
-            // the source, the other panel's directory the target.
-            KeyCode::Char('c') => self.execute("cp"),
-            KeyCode::Char('d') | KeyCode::Delete => self.rm(),
-            KeyCode::Char('m') => self.execute("mv"),
+            // Shortcuts act on the marked or selected entries, with the other
+            // panel's directory as the target, after an OK/Cancel dialog.
+            KeyCode::Char('c') => self.confirm_job(JobKind::Copy),
+            KeyCode::Char('d') | KeyCode::Delete => self.confirm_delete(),
+            KeyCode::Char('m') => self.confirm_job(JobKind::Move),
             KeyCode::Char(':') => {
                 self.mode = Mode::Command;
                 self.cmdline.clear();
@@ -542,8 +549,21 @@ impl App {
     /// `:rm` – delete the marked entries, or the selected one if none are marked.
     /// Non-empty directories need confirmation first.
     fn rm(&mut self) {
-        if self.busy() {
+        let Some(targets) = self.delete_targets() else {
             return;
+        };
+        if targets.iter().any(|t| t.kind == DeleteKind::Recursive) {
+            self.open_dialog(Dialog::ConfirmDelete(targets));
+        } else {
+            self.delete(&targets);
+        }
+    }
+
+    /// The marked or selected entries as delete targets, or `None` (with a
+    /// message) if there is nothing to delete or a job is running.
+    fn delete_targets(&mut self) -> Option<Vec<DeleteTarget>> {
+        if self.busy() {
+            return None;
         }
         let mut targets = Vec::new();
         for entry in self.active_panel().targets() {
@@ -551,16 +571,86 @@ impl App {
                 Ok(t) => targets.push(t),
                 Err(e) => {
                     self.message = Some(Message::Error(format!("rm {}: {e}", entry.name)));
-                    return;
+                    return None;
                 }
             }
         }
         if targets.is_empty() {
             self.message = Some(Message::Error("Nothing to delete".into()));
-        } else if targets.iter().any(|t| t.kind == DeleteKind::Recursive) {
-            self.open_dialog(Dialog::ConfirmDelete(targets));
-        } else {
-            self.delete(&targets);
+            return None;
+        }
+        Some(targets)
+    }
+
+    /// `d` / Delete – confirm, then delete the marked or selected entries. The
+    /// dialog also covers non-empty directories, so there is no second prompt.
+    fn confirm_delete(&mut self) {
+        if let Some(targets) = self.delete_targets() {
+            let names = self.source_names();
+            self.open_dialog(Dialog::Confirm(Confirm::new(
+                Pending::Delete(targets),
+                names,
+            )));
+        }
+    }
+
+    /// `c` / `m` – confirm, then copy or move the marked or selected entries
+    /// to the other panel's directory. Problems are reported right away.
+    fn confirm_job(&mut self, kind: JobKind) {
+        if self.busy() {
+            return;
+        }
+        let verb = kind.verb().to_lowercase();
+        let sources: Vec<PathBuf> = self
+            .active_panel()
+            .targets()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if sources.is_empty() {
+            self.message = Some(Message::Error(format!("Nothing to {verb}")));
+            return;
+        }
+        let target = self.panels[1 - self.active].cwd.clone();
+        if let Err(e) = copy::check_sources(&sources, &target) {
+            self.message = Some(Message::Error(format!("{verb}: {e}")));
+            return;
+        }
+        let pending = Pending::Job {
+            kind,
+            sources,
+            source_dir: self.active_panel().cwd.clone(),
+            target,
+        };
+        let names = self.source_names();
+        self.open_dialog(Dialog::Confirm(Confirm::new(pending, names)));
+    }
+
+    /// Names of the marked or selected entries, directories ending in `/`.
+    fn source_names(&self) -> Vec<String> {
+        self.active_panel()
+            .targets()
+            .iter()
+            .map(|e| {
+                if e.is_dir() {
+                    format!("{}/", e.name)
+                } else {
+                    e.name.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// Run a shortcut's action after its dialog was confirmed.
+    fn run_pending(&mut self, pending: Pending) {
+        match pending {
+            Pending::Job {
+                kind,
+                sources,
+                source_dir,
+                target,
+            } => self.job = Some(CopyJob::start(kind, sources, source_dir, target)),
+            Pending::Delete(targets) => self.delete(&targets),
         }
     }
 
@@ -752,10 +842,11 @@ mod tests {
         let mut app = app_in(&tmp);
         select(&mut app, "f");
         app.handle_key(key(KeyCode::Delete));
+        assert!(tmp.path().join("f").exists()); // waits for OK
+        app.handle_key(key(KeyCode::Char('y')));
         assert!(!tmp.path().join("f").exists());
         select(&mut app, "full");
         app.handle_key(key(KeyCode::Delete));
-        assert_eq!(app.mode, Mode::Dialog);
         app.handle_key(key(KeyCode::Char('y')));
         assert!(!tmp.path().join("full").exists());
     }
@@ -876,6 +967,9 @@ mod tests {
         let (_tmp, src, dst, mut app) = copy_fixture();
         select(&mut app, "a.txt");
         app.handle_key(key(KeyCode::Char('m')));
+        assert!(matches!(&app.dialog, Some(Dialog::Confirm(c)) if c.title() == "Move"));
+        assert!(app.job.is_none());
+        app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.mode, Mode::Normal);
         assert!(matches!(&app.job, Some(j) if j.kind == JobKind::Move));
         wait_done(&mut app);
@@ -885,7 +979,7 @@ mod tests {
         // On "..": nothing to move.
         app.active_panel_mut().state.select(Some(0));
         app.handle_key(key(KeyCode::Char('m')));
-        assert!(app.job.is_none());
+        assert!(app.dialog.is_none() && app.job.is_none());
         assert!(matches!(app.message, Some(Message::Error(_))));
     }
 
@@ -1177,7 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn d_key_deletes_immediately() {
+    fn d_key_confirms_then_deletes() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("f"), "").unwrap();
         std::fs::create_dir(tmp.path().join("full")).unwrap();
@@ -1185,14 +1279,47 @@ mod tests {
         let mut app = app_in(&tmp);
         select(&mut app, "f");
         app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(&app.dialog, Some(Dialog::Confirm(c)) if !c.ok && c.names == ["f"]));
+        // Cancel is selected: move to OK, then Enter.
+        app.handle_key(key(KeyCode::Left));
+        app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Normal);
         assert!(!tmp.path().join("f").exists());
 
-        // Non-empty directories still ask first.
+        // Non-empty directories: the same dialog, no second prompt.
         select(&mut app, "full");
         app.handle_key(key(KeyCode::Char('d')));
-        assert!(matches!(app.dialog, Some(Dialog::ConfirmDelete(_))));
-        assert!(tmp.path().join("full/x").exists());
+        assert!(matches!(&app.dialog, Some(Dialog::Confirm(c)) if c.names == ["full/"]));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.dialog.is_none());
+        assert!(!tmp.path().join("full").exists());
+    }
+
+    #[test]
+    fn shortcut_dialog_cancels() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        select(&mut app, "a.txt");
+        // Cancel is the default, so Enter right away cancels.
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(&app.dialog, Some(Dialog::Confirm(c)) if !c.ok));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.dialog.is_none());
+        assert!(src.join("a.txt").exists());
+        assert!(matches!(&app.message, Some(Message::Info(m)) if m == "Delete cancelled"));
+        // Tab toggles to OK; Esc and n cancel regardless.
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Tab));
+        assert!(matches!(&app.dialog, Some(Dialog::Confirm(c)) if c.ok));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(app.dialog.is_none() && app.job.is_none());
+        assert!(listing(&dst).is_empty());
+        // Problems are reported without a dialog.
+        app.panels[1].change_dir(&src, None).unwrap();
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.dialog.is_none());
+        assert!(matches!(&app.message, Some(Message::Error(m)) if m.contains("same directory")));
     }
 
     #[test]
@@ -1214,6 +1341,7 @@ mod tests {
             app.handle_key(key(KeyCode::Char(' ')));
         }
         app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('y')));
         wait_done(&mut app);
         assert_eq!(listing(&src), ["b.txt"]);
         assert_eq!(listing(&dst), ["a.txt", "c.log", "dir"]);
@@ -1254,6 +1382,8 @@ mod tests {
             app.handle_key(key(KeyCode::Char(' ')));
         }
         app.handle_key(key(KeyCode::Char('c')));
+        assert!(matches!(&app.dialog, Some(Dialog::Confirm(c)) if c.names == ["a.txt", "b.txt"]));
+        app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.mode, Mode::Normal);
         assert!(matches!(&app.job, Some(j) if j.kind == JobKind::Copy));
         wait_done(&mut app);
