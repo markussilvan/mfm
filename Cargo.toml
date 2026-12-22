@@ -1,7 +1,11 @@
 [package]
-name = "mfm"
+name = "mapes-file-manager"
 version = "0.2.0-dev"
 edition = "2024"
+
+[[bin]]
+name = "mfm"
+path = "src/main.rs"
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
