@@ -318,7 +318,7 @@ impl App {
                     self.message = Some(Message::Error(format!("cp: {e}")));
                 }
             }
-            "mv" | "rename" => self.mv(arg),
+            "mv" | "move" | "rename" => self.mv(arg),
             "help" | "h" => self.open_dialog(Dialog::Help(HelpView::new())),
             "rename-many" | "mmv" => {
                 // `:mmv [MATCH [TEMPLATE]]` – the template may contain spaces.
@@ -1327,6 +1327,7 @@ mod tests {
             ("copy *.log", "Copy"),
             ("mv", "Move"),
             ("mv z.txt", "Rename"),
+            ("move", "Move"),
             ("rm", "Delete"),
         ] {
             type_command(&mut app, cmd);

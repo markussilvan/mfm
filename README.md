@@ -81,8 +81,8 @@ a name that is taken, are reported before the dialog opens.
 | `:cd [path]`   | Change the active panel's directory (`~` and relative paths ok) |
 | `:cp [PATTERN…] [-t DIR]` | Copy entries (alias `:copy`), see below                  |
 | `:mkdir <name>` | Create a directory in the active panel's directory          |
-| `:mv`          | Move the marked entries, or the selected one, to the other panel's directory (in the background like `:cp`, same conflict dialog) |
-| `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub` |
+| `:mv`          | Move the marked entries, or the selected one, to the other panel's directory (in the background like `:cp`, same conflict dialog). Alias `:move` |
+| `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub`. Aliases `:move`, `:rename` |
 | `:mmv [MATCH [TEMPLATE]]` | Open the rename-many dialog, prefilled (alias `:rename-many`) |
 | `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories are deleted recursively; the dialog warns about them |
 | `:help`, `:h` | Show the help view                                            |

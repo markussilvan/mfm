@@ -48,7 +48,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         ":mv",
-        "Move marked or selected entries to the other panel (asks on conflicts)",
+        "Move marked or selected entries to the other panel (:move)",
     ),
     (
         ":mv <name>",
