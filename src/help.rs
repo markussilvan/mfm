@@ -62,6 +62,11 @@ const COMMANDS: &[(&str, &str)] = &[
         ":rm",
         "Delete marked or selected entries, including non-empty dirs",
     ),
+    (
+        ":!cmd",
+        "Run a shell command here; % = marked/selected entries",
+    ),
+    (":!!", "Repeat the last shell command"),
     (":help", "This help (:h)"),
     (":q", "Quit (:quit)"),
 ];

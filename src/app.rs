@@ -13,6 +13,7 @@ use crate::job::{CopyJob, Decision, JobEvent, JobKind};
 use crate::ops::{self, DeleteTarget};
 use crate::panel::Panel;
 use crate::rename::{self, Glob};
+use crate::shell;
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,11 @@ pub struct App {
     pub confirm_shortcuts: bool,
     /// Whether the command being executed came from a shortcut key.
     via_shortcut: bool,
+    /// An expanded `:!` command for the event loop to run, with the active
+    /// and other panel's directories.
+    shell_request: Option<ShellRequest>,
+    /// The last `:!` command as typed, for `:!!`.
+    last_shell: Option<String>,
     quit: bool,
 }
 
@@ -68,6 +74,8 @@ impl App {
             confirm_commands: true,
             confirm_shortcuts: true,
             via_shortcut: false,
+            shell_request: None,
+            last_shell: None,
             quit: false,
         })
     }
@@ -81,6 +89,9 @@ impl App {
                 && key.kind == KeyEventKind::Press
             {
                 self.handle_key(key);
+            }
+            if let Some(request) = self.shell_request.take() {
+                self.run_shell(terminal, &request)?;
             }
             self.tick();
         }
@@ -303,6 +314,75 @@ impl App {
         self.mode = Mode::Normal;
     }
 
+    /// `:!cmd` – expand `%` and queue the command for the event loop, which
+    /// owns the terminal. `:!!` repeats the last command.
+    fn shell(&mut self, cmd: &str) {
+        let raw = if cmd == "!" {
+            match &self.last_shell {
+                Some(last) => last.clone(),
+                None => {
+                    self.message = Some(Message::Error("No previous shell command".into()));
+                    return;
+                }
+            }
+        } else {
+            cmd.to_string()
+        };
+        if raw.is_empty() {
+            self.message = Some(Message::Error("No shell command".into()));
+            return;
+        }
+        let names: Vec<String> = self
+            .active_panel()
+            .targets()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        match shell::expand(&raw, &names) {
+            Ok(command) => {
+                self.shell_request = Some(ShellRequest {
+                    command,
+                    dir: self.active_panel().cwd.clone(),
+                    other_dir: self.panels[1 - self.active].cwd.clone(),
+                });
+                self.last_shell = Some(raw);
+            }
+            Err(e) => self.message = Some(Message::Error(format!("!: {e}"))),
+        }
+    }
+
+    /// Leave the TUI, run a shell command on the terminal, wait for Enter and
+    /// come back, like Vim's `:!`.
+    fn run_shell(&mut self, terminal: &mut DefaultTerminal, req: &ShellRequest) -> Result<()> {
+        use ratatui::crossterm::{cursor, execute, terminal as term};
+        use std::io::Write;
+
+        let mut stdout = std::io::stdout();
+        term::disable_raw_mode()?;
+        execute!(stdout, term::LeaveAlternateScreen, cursor::Show)?;
+        println!(":!{}", req.command);
+        let failure = match shell::run_interactive(&req.command, &req.dir, &req.other_dir) {
+            Ok(status) => shell::describe_failure(status),
+            Err(e) => Some(format!("cannot run shell: {e}")),
+        };
+        if let Some(f) = &failure {
+            println!("\n{f}");
+        }
+        print!("\nPress ENTER to continue");
+        stdout.flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        execute!(stdout, term::EnterAlternateScreen)?;
+        term::enable_raw_mode()?;
+        terminal.clear()?;
+
+        self.reload_panels();
+        if let Some(f) = failure {
+            self.message = Some(Message::Error(format!("!{}: {f}", req.command)));
+        }
+        Ok(())
+    }
+
     /// Run a command for a shortcut key, which may be confirmed differently.
     fn shortcut(&mut self, line: &str) {
         self.via_shortcut = true;
@@ -327,6 +407,9 @@ impl App {
 
     /// Execute an ex-style command (without the leading `:`).
     fn execute(&mut self, line: &str) {
+        if let Some(cmd) = line.trim_start().strip_prefix('!') {
+            return self.shell(cmd.trim());
+        }
         let (cmd, arg) = match line.split_once(char::is_whitespace) {
             Some((cmd, arg)) => (cmd, arg.trim()),
             None => (line, ""),
@@ -730,6 +813,14 @@ impl App {
         }
         self.active_panel().cwd.join(arg)
     }
+}
+
+/// A `:!` command waiting to be run by the event loop.
+#[derive(Debug, PartialEq)]
+struct ShellRequest {
+    command: String,
+    dir: PathBuf,
+    other_dir: PathBuf,
 }
 
 /// File names as shown in dialogs, directories (not symlinks to them) with a
@@ -1403,6 +1494,43 @@ mod tests {
         assert!(matches!(app.dialog, Some(Dialog::Confirm(_))));
         app.handle_key(key(KeyCode::Esc));
         assert!(src.join("c.log").exists());
+    }
+
+    #[test]
+    fn shell_commands_are_expanded_and_queued() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        let (src, dst) = (canon(&src), canon(&dst));
+        type_command(&mut app, "!!");
+        assert!(matches!(&app.message, Some(Message::Error(m)) if m.contains("No previous")));
+        type_command(&mut app, "!");
+        assert!(matches!(&app.message, Some(Message::Error(m)) if m == "No shell command"));
+        type_command(&mut app, "!ls %"); // cursor on ".."
+        assert!(app.shell_request.is_none());
+        assert!(matches!(&app.message, Some(Message::Error(_))));
+
+        for n in ["a.txt", "dir"] {
+            select(&mut app, n);
+            app.handle_key(key(KeyCode::Char(' ')));
+        }
+        type_command(&mut app, "!du -sh % | sort");
+        let expected = ShellRequest {
+            command: "du -sh 'dir' 'a.txt' | sort".into(), // listing order
+            dir: src.clone(),
+            other_dir: dst.clone(),
+        };
+        assert_eq!(app.shell_request.take(), Some(expected));
+
+        // `:!!` repeats it, re-expanding `%` for the current selection.
+        app.active_panel_mut().clear_marks();
+        select(&mut app, "b.txt");
+        type_command(&mut app, "!!");
+        let request = app.shell_request.take().unwrap();
+        assert_eq!(request.command, "du -sh 'b.txt' | sort");
+        assert_eq!(app.last_shell.as_deref(), Some("du -sh % | sort"));
+    }
+
+    fn canon(p: &Path) -> PathBuf {
+        std::fs::canonicalize(p).unwrap()
     }
 
     #[test]

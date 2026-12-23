@@ -752,6 +752,7 @@ version = "0.2.0-dev"
 dependencies = [
  "chrono",
  "color-eyre",
+ "libc",
  "ratatui",
  "regex",
  "serde",

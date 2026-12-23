@@ -9,6 +9,7 @@ mod job;
 mod ops;
 mod panel;
 mod rename;
+mod shell;
 mod ui;
 
 use std::path::PathBuf;

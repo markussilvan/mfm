@@ -94,12 +94,30 @@ commands and for shortcuts.
 | `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub`. Aliases `:move`, `:rename` |
 | `:mmv [MATCH [TEMPLATE]]` | Open the rename-many dialog, prefilled (alias `:rename-many`) |
 | `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories are deleted recursively; the dialog warns about them |
+| `:!cmd`       | Run a shell command in the active panel's directory, see below |
+| `:!!`          | Repeat the last shell command                                 |
 | `:help`, `:h` | Show the help view                                            |
 | `:q`, `:quit`  | Quit                                                          |
 
 In command mode `←`/`→`, `Home`/`End` (`Ctrl-A`/`Ctrl-E`) move the cursor,
 `Ctrl-W` deletes a word, `Ctrl-U` deletes to the start of the line, `Esc`
 cancels, and `Backspace` on an empty line returns to normal mode.
+
+### Shell commands
+
+`:!cmd` runs `cmd` with your shell (`$SHELL -c`, or `/bin/sh`) in the active
+panel's directory, like Vim's `:!`. mfm steps aside while it runs, so
+interactive programs such as `less` or `vim` work, then waits for `Enter` and
+reloads both panels.
+
+- `%` expands to the marked entries, or the selected one if nothing is marked,
+  each quoted for the shell: `:!du -sh %`. Write `%%` or `\%` for a literal
+  `%`, as in `:!date +%%Y`.
+- `$MFM_DIR` and `$MFM_OTHER_DIR` hold the active and the other panel's
+  directory: `:!tar czf "$MFM_OTHER_DIR/backup.tgz" %`.
+- `:!!` repeats the last command, with `%` expanded for the current selection.
+- `Ctrl-C` stops the command, not mfm. A non-zero exit status is shown in the
+  status line.
 
 ### Copying
 
