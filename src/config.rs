@@ -5,7 +5,9 @@
 //! ```json
 //! {
 //!   "left_dir": "~/work",
-//!   "right_dir": "/tmp"
+//!   "right_dir": "/tmp",
+//!   "confirm_commands": true,
+//!   "confirm_shortcuts": false
 //! }
 //! ```
 //!
@@ -23,6 +25,10 @@ pub struct Config {
     pub left_dir: Option<String>,
     /// Where the right panel opens at startup.
     pub right_dir: Option<String>,
+    /// Ask OK/Cancel before `:cp`, `:mv` and `:rm` (default true).
+    pub confirm_commands: Option<bool>,
+    /// Ask OK/Cancel before the `c`, `m`, `d` and Delete shortcuts (default true).
+    pub confirm_shortcuts: Option<bool>,
 }
 
 /// The candidate config files, in the order they are looked up. `xdg` is
@@ -92,6 +98,10 @@ mod tests {
         let c = parse(r#"{"left_dir": "~/a", "right_dir": "/b"}"#).unwrap();
         assert_eq!(c.left_dir.as_deref(), Some("~/a"));
         assert_eq!(c.right_dir.as_deref(), Some("/b"));
+        let c = parse(r#"{"confirm_commands": false, "confirm_shortcuts": true}"#).unwrap();
+        assert_eq!(c.confirm_commands, Some(false));
+        assert_eq!(c.confirm_shortcuts, Some(true));
+        assert!(parse(r#"{"confirm_commands": "no"}"#).is_err());
         assert!(parse(r#"{"left": "x"}"#).is_err()); // unknown key
         assert!(parse(r#"{"left_dir": 1}"#).is_err());
         assert!(parse("{").is_err());

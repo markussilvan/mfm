@@ -45,6 +45,12 @@ pub struct App {
     pub job: Option<CopyJob>,
     /// Conflict list waiting to be shown once the user is back in normal mode.
     pending_conflicts: Option<Vec<String>>,
+    /// Ask OK/Cancel before `:cp`, `:mv` and `:rm` typed on the command line.
+    pub confirm_commands: bool,
+    /// Ask OK/Cancel before the `c`, `m`, `d` and Delete shortcuts.
+    pub confirm_shortcuts: bool,
+    /// Whether the command being executed came from a shortcut key.
+    via_shortcut: bool,
     quit: bool,
 }
 
@@ -59,6 +65,9 @@ impl App {
             dialog: None,
             job: None,
             pending_conflicts: None,
+            confirm_commands: true,
+            confirm_shortcuts: true,
+            via_shortcut: false,
             quit: false,
         })
     }
@@ -227,9 +236,9 @@ impl App {
             }
             // Shortcuts run the plain commands: the marked or selected entries
             // are the source, the other panel's directory the target.
-            KeyCode::Char('c') => self.execute("cp"),
-            KeyCode::Char('d') | KeyCode::Delete => self.execute("rm"),
-            KeyCode::Char('m') => self.execute("mv"),
+            KeyCode::Char('c') => self.shortcut("cp"),
+            KeyCode::Char('d') | KeyCode::Delete => self.shortcut("rm"),
+            KeyCode::Char('m') => self.shortcut("mv"),
             KeyCode::Char(':') => {
                 self.mode = Mode::Command;
                 self.cmdline.clear();
@@ -292,6 +301,28 @@ impl App {
     fn leave_command_mode(&mut self) {
         self.cmdline.clear();
         self.mode = Mode::Normal;
+    }
+
+    /// Run a command for a shortcut key, which may be confirmed differently.
+    fn shortcut(&mut self, line: &str) {
+        self.via_shortcut = true;
+        self.execute(line);
+        self.via_shortcut = false;
+    }
+
+    /// Ask OK/Cancel before running `pending`, unless confirmations are turned
+    /// off for where the command came from (shortcut or command line).
+    fn confirm(&mut self, pending: Pending, names: Vec<String>) {
+        let ask = if self.via_shortcut {
+            self.confirm_shortcuts
+        } else {
+            self.confirm_commands
+        };
+        if ask {
+            self.open_dialog(Dialog::Confirm(Confirm::new(pending, names)));
+        } else {
+            self.run_pending(pending);
+        }
     }
 
     /// Execute an ex-style command (without the leading `:`).
@@ -534,7 +565,7 @@ impl App {
             name,
             new_name: arg.to_string(),
         };
-        self.open_dialog(Dialog::Confirm(Confirm::new(pending, names)));
+        self.confirm(pending, names);
     }
 
     /// Rename `from` to `to` after `:mv <name>` was confirmed.
@@ -562,10 +593,7 @@ impl App {
         if let Some(targets) = self.delete_targets() {
             let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
             let names = names_of(&paths);
-            self.open_dialog(Dialog::Confirm(Confirm::new(
-                Pending::Delete(targets),
-                names,
-            )));
+            self.confirm(Pending::Delete(targets), names);
         }
     }
 
@@ -601,7 +629,7 @@ impl App {
             source_dir: self.active_panel().cwd.clone(),
             target,
         };
-        self.open_dialog(Dialog::Confirm(Confirm::new(pending, names)));
+        self.confirm(pending, names);
     }
 
     /// Run a command's action after its dialog was confirmed.
@@ -1344,6 +1372,37 @@ mod tests {
         }
         assert_eq!(listing(&src), ["a.txt", "b.txt", "c.log", "dir"]);
         assert!(listing(&dst).is_empty());
+    }
+
+    #[test]
+    fn confirmations_can_be_turned_off() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        // Commands run right away; shortcuts still ask.
+        app.confirm_commands = false;
+        select(&mut app, "a.txt");
+        type_command(&mut app, "rm");
+        assert!(app.dialog.is_none());
+        assert!(!src.join("a.txt").exists());
+        select(&mut app, "b.txt");
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.dialog, Some(Dialog::Confirm(_))));
+        app.handle_key(key(KeyCode::Esc));
+
+        // Shortcuts run right away; commands ask again.
+        app.confirm_commands = true;
+        app.confirm_shortcuts = false;
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.dialog.is_none());
+        wait_done(&mut app);
+        assert_eq!(listing(&dst), ["b.txt"]);
+        select(&mut app, "c.log");
+        type_command(&mut app, "mv");
+        assert!(matches!(app.dialog, Some(Dialog::Confirm(_))));
+        app.handle_key(key(KeyCode::Esc));
+        type_command(&mut app, "mv c.txt");
+        assert!(matches!(app.dialog, Some(Dialog::Confirm(_))));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(src.join("c.log").exists());
     }
 
     #[test]

@@ -65,6 +65,8 @@ fn main() -> Result<()> {
 
     // Load directories before touching the terminal so errors print normally.
     let mut app = App::new(&left, &right)?;
+    app.confirm_commands = config.confirm_commands.unwrap_or(true);
+    app.confirm_shortcuts = config.confirm_shortcuts.unwrap_or(true);
     if !problems.is_empty() {
         app.message = Some(Message::Error(problems.join("; ")));
     }

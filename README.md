@@ -25,15 +25,22 @@ Every setting is optional:
 ```json
 {
   "left_dir": "~/work",
-  "right_dir": "/tmp"
+  "right_dir": "/tmp",
+  "confirm_commands": true,
+  "confirm_shortcuts": false
 }
 ```
 
-| Setting     | Meaning                                  |
-|-------------|------------------------------------------|
-| `left_dir`  | Directory the left panel opens at startup  |
-| `right_dir` | Directory the right panel opens at startup |
+| Setting             | Meaning                                                                 | Default |
+|---------------------|-------------------------------------------------------------------------|---------|
+| `left_dir`          | Directory the left panel opens at startup                               | current directory |
+| `right_dir`         | Directory the right panel opens at startup                              | same as the left panel |
+| `confirm_commands`  | Ask OK/Cancel before `:cp`, `:mv` and `:rm` typed on the command line | `true`  |
+| `confirm_shortcuts` | Ask OK/Cancel before the `c`, `m`, `d` and `Delete` shortcuts           | `true`  |
 
+- With a confirmation turned off, `:rm` (or `d`) deletes non-empty directories
+  recursively without asking. The "files exist" dialog of a copy or move is
+  still shown, since it asks what to do rather than whether to go ahead.
 - `~` means your home directory, and other relative paths are relative to the
   directory mfm is started in.
 - Directories given on the command line take precedence.
@@ -72,7 +79,9 @@ target.
 action, source and target. **Cancel** is selected, so a stray `Enter` does
 nothing: press `y` to confirm, or switch to OK with `←`/`→`, `Tab` or `h`/`l`
 and press `Enter`. `n` or `Esc` cancels. Problems, such as nothing to act on or
-a name that is taken, are reported before the dialog opens.
+a name that is taken, are reported before the dialog opens. The dialogs can be
+turned off in the [configuration file](#configuration), separately for typed
+commands and for shortcuts.
 
 ### Commands
 
