@@ -11,7 +11,7 @@ use crate::app::{App, Message, Mode, home_dir};
 use crate::dialog::{Confirm, Dialog, FIELD_LABELS, HelpView, Pending, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
 use crate::job::CopyJob;
-use crate::ops::{DeleteKind, DeleteTarget};
+use crate::ops::DeleteKind;
 use crate::panel::Panel;
 use crate::rename::Status;
 
@@ -32,7 +32,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     render_status(frame, app, status_area);
     let verb = app.job.as_ref().map_or("Copy", |j| j.kind.verb());
     match &mut app.dialog {
-        Some(Dialog::ConfirmDelete(targets)) => render_confirm_delete(frame, targets, panels_area),
         Some(Dialog::Confirm(c)) => {
             let source_dir = app.panels[app.active].cwd.clone();
             render_confirm(frame, c, &source_dir, panels_area);
@@ -57,73 +56,14 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     popup
 }
 
-/// Centered confirmation dialog for a recursive delete.
-fn render_confirm_delete(frame: &mut Frame, targets: &[DeleteTarget], area: Rect) {
-    const MAX_LISTED: usize = 8;
-    let recursive: Vec<&str> = targets
-        .iter()
-        .filter(|t| t.kind == DeleteKind::Recursive)
-        .map(|t| t.name.as_str())
-        .collect();
-
-    let warn = Style::new().fg(Color::Red).bold();
-    let mut lines = vec![Line::from(if recursive.len() == 1 {
-        "This directory is not empty:".to_string()
-    } else {
-        format!("{} directories are not empty:", recursive.len())
-    })];
-    for name in recursive.iter().take(MAX_LISTED) {
-        lines.push(Line::styled(
-            format!("  {name}/"),
-            Style::new().fg(Color::Blue).bold(),
-        ));
-    }
-    if recursive.len() > MAX_LISTED {
-        lines.push(Line::from(format!(
-            "  … and {} more",
-            recursive.len() - MAX_LISTED
-        )));
-    }
-    lines.push(Line::from(""));
-    let others = targets.len() - recursive.len();
-    let what = if others > 0 {
-        format!("Delete them recursively, and {others} other item(s)?")
-    } else if recursive.len() == 1 {
-        "Delete it and everything in it?".to_string()
-    } else {
-        "Delete them and everything in them?".to_string()
-    };
-    lines.push(Line::styled(what, warn));
-    lines.push(Line::from(""));
-    lines.push(
-        Line::from(vec![
-            Span::styled("[y]", Style::new().fg(MARK).bold()),
-            Span::raw(" Yes    "),
-            Span::styled("[n]", Style::new().fg(MARK).bold()),
-            Span::raw(" No"),
-        ])
-        .centered(),
-    );
-
-    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
-    let popup = centered(area, (content_width + 4).max(30), lines.len() as u16 + 2);
-
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(Color::Red))
-        .title(Line::styled(" Delete ", warn).centered())
-        .padding(ratatui::widgets::Padding::horizontal(1));
-    frame.render_widget(Clear, popup);
-    frame.render_widget(Paragraph::new(lines).block(block), popup);
-}
-
-/// OK/Cancel dialog for the `c`, `m`, `d` and Delete shortcuts.
+/// OK/Cancel dialog for `:cp`, `:mv`, `:rm` and their shortcuts.
 fn render_confirm(frame: &mut Frame, c: &Confirm, source_dir: &Path, area: Rect) {
     const MAX_LISTED: usize = 8;
     let warn = Style::new().fg(Color::Red).bold();
     let label = Style::new().fg(Color::DarkGray);
     let (color, target, recursive) = match &c.pending {
         Pending::Job { target, .. } => (ACCENT, Some(target.as_path()), Vec::new()),
+        Pending::Rename { to, .. } => (ACCENT, Some(to.as_path()), Vec::new()),
         Pending::Delete(targets) => (
             Color::Red,
             None,

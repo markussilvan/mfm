@@ -9,6 +9,7 @@ const INTRO: &[&str] = &[
     "on its own; the active panel (highlighted) is the source for operations and",
     "the other one is the target. Mark several entries with Space to act on all",
     "of them at once; with nothing marked, commands act on the entry under the cursor.",
+    ":cp, :mv and :rm ask OK/Cancel first; Cancel is selected, y confirms.",
     "Startup directories can be set in ~/.mfm-config.json (see the README).",
 ];
 
@@ -20,10 +21,10 @@ const KEYS: &[(&str, &str)] = &[
     ("Backspace h ←", "Parent directory"),
     ("Tab", "Switch active panel"),
     ("Space", "Mark / unmark entry and move down"),
-    ("c", "Copy to the other panel (OK/Cancel dialog)"),
-    ("m", "Move to the other panel (OK/Cancel dialog)"),
+    ("c", "Copy to the other panel"),
+    ("m", "Move to the other panel"),
     ("M", "Rename many entries (dialog)"),
-    ("d Delete", "Delete (OK/Cancel dialog)"),
+    ("d Delete", "Delete (same as :rm)"),
     ("Esc", "Cancel a running copy"),
     (".", "Show / hide hidden files"),
     ("r", "Refresh"),
@@ -59,7 +60,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         ":rm",
-        "Delete marked or selected entries; asks before deleting non-empty dirs",
+        "Delete marked or selected entries, including non-empty dirs",
     ),
     (":help", "This help (:h)"),
     (":q", "Quit (:quit)"),

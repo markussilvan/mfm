@@ -53,9 +53,9 @@ Every setting is optional:
 | `Backspace`, `h`, `←`       | Parent directory                |
 | `Tab`                       | Switch active panel             |
 | `Space`                     | Mark / unmark entry, move down  |
-| `c`                         | Copy to the other panel (`:cp`), after confirmation |
-| `m`                         | Move to the other panel (`:mv`), after confirmation |
-| `d`, `Delete`               | Delete (`:rm`), after confirmation |
+| `c`                         | Copy to the other panel (`:cp`) |
+| `m`                         | Move to the other panel (`:mv`) |
+| `d`, `Delete`               | Delete (`:rm`)                  |
 | `Esc`                       | Cancel a running copy           |
 | `M`                         | Rename many (dialog)            |
 | `.`                         | Toggle hidden files             |
@@ -66,11 +66,13 @@ Every setting is optional:
 
 The `c`, `m`, `d` and `Delete` shortcuts act on the marked entries, or the
 selected one if nothing is marked, with the other panel's directory as the
-target. They first show a dialog with the action, source and target.
-**Cancel** is selected, so a stray `Enter` does nothing: press `y` to confirm,
-or switch to OK with `←`/`→`, `Tab` or `h`/`l` and press `Enter`. `n` or `Esc`
-cancels. The commands typed on the
-command line (`:cp`, `:mv`, `:rm`) run without this dialog.
+target.
+
+`:cp`, `:mv` and `:rm`, and so these shortcuts, first show a dialog with the
+action, source and target. **Cancel** is selected, so a stray `Enter` does
+nothing: press `y` to confirm, or switch to OK with `←`/`→`, `Tab` or `h`/`l`
+and press `Enter`. `n` or `Esc` cancels. Problems, such as nothing to act on or
+a name that is taken, are reported before the dialog opens.
 
 ### Commands
 
@@ -82,7 +84,7 @@ command line (`:cp`, `:mv`, `:rm`) run without this dialog.
 | `:mv`          | Move the marked entries, or the selected one, to the other panel's directory (in the background like `:cp`, same conflict dialog) |
 | `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub` |
 | `:mmv [MATCH [TEMPLATE]]` | Open the rename-many dialog, prefilled (alias `:rename-many`) |
-| `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories ask for confirmation (`y`/`n`) |
+| `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories are deleted recursively; the dialog warns about them |
 | `:help`, `:h` | Show the help view                                            |
 | `:q`, `:quit`  | Quit                                                          |
 

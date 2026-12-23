@@ -10,7 +10,7 @@ use crate::copy::{self, Report};
 use crate::dialog::{Confirm, Dialog, HelpView, Outcome, Pending, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
 use crate::job::{CopyJob, Decision, JobEvent, JobKind};
-use crate::ops::{self, DeleteKind, DeleteTarget};
+use crate::ops::{self, DeleteTarget};
 use crate::panel::Panel;
 use crate::rename::{self, Glob};
 use crate::ui;
@@ -178,13 +178,6 @@ impl App {
         };
         self.mode = Mode::Normal;
         match dialog {
-            Dialog::ConfirmDelete(targets) => match key.code {
-                KeyCode::Char('y' | 'Y') => self.delete(&targets),
-                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {
-                    self.message = Some(Message::Info("Deletion cancelled".into()));
-                }
-                _ => self.open_dialog(Dialog::ConfirmDelete(targets)),
-            },
             Dialog::Confirm(mut c) => match c.handle_key(key) {
                 Outcome::Continue => self.open_dialog(Dialog::Confirm(c)),
                 Outcome::Cancel => {
@@ -232,11 +225,11 @@ impl App {
                     self.message = Some(Message::Info("Cancelling copy…".into()));
                 }
             }
-            // Shortcuts act on the marked or selected entries, with the other
-            // panel's directory as the target, after an OK/Cancel dialog.
-            KeyCode::Char('c') => self.confirm_job(JobKind::Copy),
-            KeyCode::Char('d') | KeyCode::Delete => self.confirm_delete(),
-            KeyCode::Char('m') => self.confirm_job(JobKind::Move),
+            // Shortcuts run the plain commands: the marked or selected entries
+            // are the source, the other panel's directory the target.
+            KeyCode::Char('c') => self.execute("cp"),
+            KeyCode::Char('d') | KeyCode::Delete => self.execute("rm"),
+            KeyCode::Char('m') => self.execute("mv"),
             KeyCode::Char(':') => {
                 self.mode = Mode::Command;
                 self.cmdline.clear();
@@ -411,8 +404,7 @@ impl App {
         };
         copy::check_sources(&sources, &target)?;
         let target = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
-        let source_dir = self.active_panel().cwd.clone();
-        self.job = Some(CopyJob::start(JobKind::Copy, sources, source_dir, target));
+        self.confirm_job(JobKind::Copy, sources, target);
         Ok(())
     }
 
@@ -503,8 +495,7 @@ impl App {
         }
         let target = self.panels[1 - self.active].cwd.clone();
         copy::check_sources(&sources, &target)?;
-        let source_dir = self.active_panel().cwd.clone();
-        self.job = Some(CopyJob::start(JobKind::Move, sources, source_dir, target));
+        self.confirm_job(JobKind::Move, sources, target);
         Ok(())
     }
 
@@ -531,7 +522,25 @@ impl App {
         if to == from {
             return;
         }
-        if let Err(e) = ops::rename(&from, &to) {
+        // Report a taken name now rather than after the dialog.
+        if to.symlink_metadata().is_ok() {
+            self.message = Some(Message::Error(format!("mv {name}: {arg} already exists")));
+            return;
+        }
+        let names = names_of(std::slice::from_ref(&from));
+        let pending = Pending::Rename {
+            from,
+            to,
+            name,
+            new_name: arg.to_string(),
+        };
+        self.open_dialog(Dialog::Confirm(Confirm::new(pending, names)));
+    }
+
+    /// Rename `from` to `to` after `:mv <name>` was confirmed.
+    fn rename(&mut self, from: &Path, to: &Path, name: &str, new_name: &str) {
+        let arg = new_name;
+        if let Err(e) = ops::rename(from, to) {
             self.message = Some(Message::Error(format!("mv {name}: {e}")));
             return;
         }
@@ -546,16 +555,17 @@ impl App {
             .get_or_insert_with(|| Message::Info(format!("Renamed {name} to {arg}")));
     }
 
-    /// `:rm` – delete the marked entries, or the selected one if none are marked.
-    /// Non-empty directories need confirmation first.
+    /// `:rm` – delete the marked entries, or the selected one if none are
+    /// marked, after an OK/Cancel dialog. The dialog warns about non-empty
+    /// directories, which are deleted recursively.
     fn rm(&mut self) {
-        let Some(targets) = self.delete_targets() else {
-            return;
-        };
-        if targets.iter().any(|t| t.kind == DeleteKind::Recursive) {
-            self.open_dialog(Dialog::ConfirmDelete(targets));
-        } else {
-            self.delete(&targets);
+        if let Some(targets) = self.delete_targets() {
+            let paths: Vec<PathBuf> = targets.iter().map(|t| t.path.clone()).collect();
+            let names = names_of(&paths);
+            self.open_dialog(Dialog::Confirm(Confirm::new(
+                Pending::Delete(targets),
+                names,
+            )));
         }
     }
 
@@ -582,66 +592,19 @@ impl App {
         Some(targets)
     }
 
-    /// `d` / Delete – confirm, then delete the marked or selected entries. The
-    /// dialog also covers non-empty directories, so there is no second prompt.
-    fn confirm_delete(&mut self) {
-        if let Some(targets) = self.delete_targets() {
-            let names = self.source_names();
-            self.open_dialog(Dialog::Confirm(Confirm::new(
-                Pending::Delete(targets),
-                names,
-            )));
-        }
-    }
-
-    /// `c` / `m` – confirm, then copy or move the marked or selected entries
-    /// to the other panel's directory. Problems are reported right away.
-    fn confirm_job(&mut self, kind: JobKind) {
-        if self.busy() {
-            return;
-        }
-        let verb = kind.verb().to_lowercase();
-        let sources: Vec<PathBuf> = self
-            .active_panel()
-            .targets()
-            .iter()
-            .map(|e| e.path.clone())
-            .collect();
-        if sources.is_empty() {
-            self.message = Some(Message::Error(format!("Nothing to {verb}")));
-            return;
-        }
-        let target = self.panels[1 - self.active].cwd.clone();
-        if let Err(e) = copy::check_sources(&sources, &target) {
-            self.message = Some(Message::Error(format!("{verb}: {e}")));
-            return;
-        }
+    /// Ask before copying or moving `sources` (from the active panel) to `target`.
+    fn confirm_job(&mut self, kind: JobKind, sources: Vec<PathBuf>, target: PathBuf) {
+        let names = names_of(&sources);
         let pending = Pending::Job {
             kind,
             sources,
             source_dir: self.active_panel().cwd.clone(),
             target,
         };
-        let names = self.source_names();
         self.open_dialog(Dialog::Confirm(Confirm::new(pending, names)));
     }
 
-    /// Names of the marked or selected entries, directories ending in `/`.
-    fn source_names(&self) -> Vec<String> {
-        self.active_panel()
-            .targets()
-            .iter()
-            .map(|e| {
-                if e.is_dir() {
-                    format!("{}/", e.name)
-                } else {
-                    e.name.clone()
-                }
-            })
-            .collect()
-    }
-
-    /// Run a shortcut's action after its dialog was confirmed.
+    /// Run a command's action after its dialog was confirmed.
     fn run_pending(&mut self, pending: Pending) {
         match pending {
             Pending::Job {
@@ -651,6 +614,12 @@ impl App {
                 target,
             } => self.job = Some(CopyJob::start(kind, sources, source_dir, target)),
             Pending::Delete(targets) => self.delete(&targets),
+            Pending::Rename {
+                from,
+                to,
+                name,
+                new_name,
+            } => self.rename(&from, &to, &name, &new_name),
         }
     }
 
@@ -735,6 +704,25 @@ impl App {
     }
 }
 
+/// File names as shown in dialogs, directories (not symlinks to them) with a
+/// trailing `/`.
+fn names_of(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| {
+            let name = p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                format!("{name}/")
+            } else {
+                name
+            }
+        })
+        .collect()
+}
+
 fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("1 {word}")
@@ -763,6 +751,14 @@ mod tests {
             app.handle_key(key(KeyCode::Char(c)));
         }
         app.handle_key(key(KeyCode::Enter));
+    }
+
+    /// Type a command and press OK in its confirmation dialog, if one opens.
+    fn run_command(app: &mut App, text: &str) {
+        type_command(app, text);
+        if matches!(app.dialog, Some(Dialog::Confirm(_))) {
+            app.handle_key(key(KeyCode::Char('y')));
+        }
     }
 
     #[test]
@@ -825,11 +821,11 @@ mod tests {
         std::fs::create_dir(tmp.path().join("d")).unwrap();
         let mut app = app_in(&tmp);
         select(&mut app, "f");
-        type_command(&mut app, "rm");
+        run_command(&mut app, "rm");
         assert_eq!(app.mode, Mode::Normal);
         assert!(!tmp.path().join("f").exists());
         select(&mut app, "d");
-        type_command(&mut app, "rm");
+        run_command(&mut app, "rm");
         assert!(!tmp.path().join("d").exists());
         assert_eq!(app.active_panel().entries.len(), 1); // only ".."
     }
@@ -855,7 +851,7 @@ mod tests {
     fn rm_on_parent_entry_does_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = app_in(&tmp);
-        type_command(&mut app, "rm");
+        run_command(&mut app, "rm");
         assert!(matches!(app.message, Some(Message::Error(_))));
         assert!(tmp.path().exists());
     }
@@ -866,7 +862,7 @@ mod tests {
         std::fs::File::create(tmp.path().join("f")).unwrap();
         let mut app = app_in(&tmp);
         select(&mut app, "f");
-        type_command(&mut app, "rm other");
+        run_command(&mut app, "rm other");
         assert!(tmp.path().join("f").exists());
         assert!(matches!(app.message, Some(Message::Error(_))));
     }
@@ -924,16 +920,16 @@ mod tests {
         let mut app = app_in(&tmp);
 
         select(&mut app, "old.txt");
-        type_command(&mut app, "mv new name.txt");
+        run_command(&mut app, "mv new name.txt");
         assert!(!p.join("old.txt").exists() && p.join("new name.txt").exists());
         assert_eq!(app.active_panel().selected().unwrap().name, "new name.txt");
 
-        type_command(&mut app, "mv taken");
+        run_command(&mut app, "mv taken");
         assert!(matches!(app.message, Some(Message::Error(_))));
         assert_eq!(std::fs::read_to_string(p.join("taken")).unwrap(), "keep");
 
         select(&mut app, "dir");
-        type_command(&mut app, "mv renamed");
+        run_command(&mut app, "mv renamed");
         assert!(p.join("renamed").is_dir());
     }
 
@@ -944,13 +940,13 @@ mod tests {
         std::fs::write(p.join("a"), "").unwrap();
         std::fs::write(p.join("b"), "").unwrap();
         let mut app = app_in(&tmp);
-        type_command(&mut app, "mv x"); // cursor on ".."
+        run_command(&mut app, "mv x"); // cursor on ".."
         assert!(matches!(app.message, Some(Message::Error(_))));
 
         select(&mut app, "a");
         app.handle_key(key(KeyCode::Char(' ')));
         app.handle_key(key(KeyCode::Char(' ')));
-        type_command(&mut app, "mv x");
+        run_command(&mut app, "mv x");
         assert!(matches!(app.message, Some(Message::Error(_))));
         assert!(p.join("a").exists() && p.join("b").exists());
 
@@ -958,7 +954,7 @@ mod tests {
         select(&mut app, "a");
         app.handle_key(key(KeyCode::Char(' '))); // unmark a; only b stays marked
         select(&mut app, "a");
-        type_command(&mut app, "mv x");
+        run_command(&mut app, "mv x");
         assert!(p.join("a").exists() && p.join("x").exists() && !p.join("b").exists());
     }
 
@@ -1142,7 +1138,7 @@ mod tests {
     fn cp_copies_cursor_entry_to_other_panel() {
         let (_tmp, _src, dst, mut app) = copy_fixture();
         select(&mut app, "dir");
-        type_command(&mut app, "cp");
+        run_command(&mut app, "cp");
         assert!(app.job.is_some());
         wait_done(&mut app);
         assert_eq!(
@@ -1162,20 +1158,20 @@ mod tests {
             app.handle_key(key(KeyCode::Char(' ')));
         }
         // With marks, the pattern filters the marked set.
-        type_command(&mut app, "copy *.txt");
+        run_command(&mut app, "copy *.txt");
         wait_done(&mut app);
         assert_eq!(listing(&dst), ["a.txt"]);
         assert_eq!(app.active_panel().marked_count(), 0); // cleared on success
 
         // Without marks, the pattern picks from the whole listing.
-        type_command(&mut app, "cp *.txt *.log");
+        run_command(&mut app, "cp *.txt *.log");
         wait_for(&mut app, |a| a.dialog.is_some()); // a.txt exists now
         app.handle_key(key(KeyCode::Char('s')));
         wait_done(&mut app);
         assert_eq!(listing(&dst), ["a.txt", "b.txt", "c.log"]);
         assert!(matches!(&app.message, Some(Message::Info(m)) if m.contains("1 skipped")));
 
-        type_command(&mut app, "cp *.zip");
+        run_command(&mut app, "cp *.zip");
         assert!(app.job.is_none());
         assert!(matches!(app.message, Some(Message::Error(_))));
     }
@@ -1184,12 +1180,12 @@ mod tests {
     fn cp_target_option() {
         let (_tmp, src, dst, mut app) = copy_fixture();
         select(&mut app, "a.txt");
-        type_command(&mut app, "cp -t dir");
+        run_command(&mut app, "cp -t dir");
         wait_done(&mut app);
         assert!(src.join("dir/a.txt").exists());
         assert!(listing(&dst).is_empty());
 
-        type_command(&mut app, r#"cp b.txt -t "../dst""#);
+        run_command(&mut app, r#"cp b.txt -t "../dst""#);
         wait_done(&mut app);
         assert_eq!(listing(&dst), ["b.txt"]);
 
@@ -1208,7 +1204,7 @@ mod tests {
         // `--` allows patterns that start with a dash.
         std::fs::write(src.join("-odd"), "").unwrap();
         app.panels[0].refresh().unwrap();
-        type_command(&mut app, "cp -- -odd");
+        run_command(&mut app, "cp -- -odd");
         wait_done(&mut app);
         assert!(dst.join("-odd").exists());
     }
@@ -1219,7 +1215,7 @@ mod tests {
         std::fs::write(dst.join("a.txt"), "old").unwrap();
         select(&mut app, "a.txt");
 
-        type_command(&mut app, "cp");
+        run_command(&mut app, "cp");
         wait_for(&mut app, |a| a.dialog.is_some());
         assert!(
             matches!(&app.dialog, Some(Dialog::CopyConflicts { conflicts, .. }) if conflicts == &["a.txt"])
@@ -1228,7 +1224,7 @@ mod tests {
         wait_done(&mut app);
         assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
 
-        type_command(&mut app, "cp");
+        run_command(&mut app, "cp");
         wait_for(&mut app, |a| a.dialog.is_some());
         app.handle_key(key(KeyCode::Char('x'))); // ignored, dialog stays
         assert_eq!(app.mode, Mode::Dialog);
@@ -1241,7 +1237,7 @@ mod tests {
     fn busy_while_copying() {
         let (_tmp, src, _dst, mut app) = copy_fixture();
         select(&mut app, "a.txt");
-        type_command(&mut app, "cp");
+        run_command(&mut app, "cp");
         // The job stays registered until tick() sees it finish.
         assert!(app.job.is_some());
         for cmd in ["cp", "rm", "mv x", "mmv * x"] {
@@ -1265,7 +1261,7 @@ mod tests {
         std::fs::write(tmp.path().join("f"), "").unwrap();
         let mut app = app_in(&tmp); // both panels show the same directory
         select(&mut app, "f");
-        type_command(&mut app, "cp");
+        run_command(&mut app, "cp");
         assert!(app.job.is_none());
         assert!(matches!(&app.message, Some(Message::Error(m)) if m.contains("same directory")));
     }
@@ -1323,11 +1319,38 @@ mod tests {
     }
 
     #[test]
+    fn commands_wait_for_confirmation() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        select(&mut app, "a.txt");
+        for (cmd, title) in [
+            ("cp", "Copy"),
+            ("copy *.log", "Copy"),
+            ("mv", "Move"),
+            ("mv z.txt", "Rename"),
+            ("rm", "Delete"),
+        ] {
+            type_command(&mut app, cmd);
+            assert!(
+                matches!(&app.dialog, Some(Dialog::Confirm(c)) if c.title() == title && !c.ok),
+                "{cmd}"
+            );
+            app.handle_key(key(KeyCode::Enter)); // Cancel is the default
+            assert!(app.dialog.is_none() && app.job.is_none(), "{cmd}");
+            assert!(
+                matches!(&app.message, Some(Message::Info(m)) if m == &format!("{title} cancelled")),
+                "{cmd}"
+            );
+        }
+        assert_eq!(listing(&src), ["a.txt", "b.txt", "c.log", "dir"]);
+        assert!(listing(&dst).is_empty());
+    }
+
+    #[test]
     fn mv_without_args_moves_to_other_panel() {
         let (_tmp, src, dst, mut app) = copy_fixture();
         // Cursor entry.
         select(&mut app, "dir");
-        type_command(&mut app, "mv");
+        run_command(&mut app, "mv");
         assert!(matches!(&app.job, Some(j) if j.kind == JobKind::Move));
         wait_done(&mut app);
         assert!(!src.join("dir").exists());
@@ -1352,14 +1375,14 @@ mod tests {
         let (_tmp, src, dst, mut app) = copy_fixture();
         std::fs::write(dst.join("a.txt"), "old").unwrap();
         select(&mut app, "a.txt");
-        type_command(&mut app, "mv");
+        run_command(&mut app, "mv");
         wait_for(&mut app, |a| a.dialog.is_some());
         app.handle_key(key(KeyCode::Char('s')));
         wait_done(&mut app);
         assert!(src.join("a.txt").exists()); // skipped, so not moved
         assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
 
-        type_command(&mut app, "mv");
+        run_command(&mut app, "mv");
         wait_for(&mut app, |a| a.dialog.is_some());
         app.handle_key(key(KeyCode::Char('o')));
         wait_done(&mut app);
@@ -1369,7 +1392,7 @@ mod tests {
         // Both panels in the same directory.
         app.panels[1].change_dir(&src, None).unwrap();
         select(&mut app, "b.txt");
-        type_command(&mut app, "mv");
+        run_command(&mut app, "mv");
         assert!(app.job.is_none());
         assert!(matches!(&app.message, Some(Message::Error(m)) if m.contains("same directory")));
     }

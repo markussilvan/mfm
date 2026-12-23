@@ -11,9 +11,7 @@ use crate::rename::{self, Glob, RenamePlan, Template};
 
 #[derive(Debug)]
 pub enum Dialog {
-    /// Yes/no before deleting non-empty directories recursively.
-    ConfirmDelete(Vec<DeleteTarget>),
-    /// OK/Cancel before a shortcut (`c`, `m`, `d`, Delete) runs.
+    /// OK/Cancel before `:cp`, `:mv` or `:rm` (and their shortcuts) run.
     Confirm(Confirm),
     RenameMany(RenameDialog),
     Help(HelpView),
@@ -24,7 +22,7 @@ pub enum Dialog {
     },
 }
 
-/// What a confirmed shortcut does.
+/// What a confirmed command does.
 #[derive(Debug)]
 pub enum Pending {
     /// Copy or move `sources` from `source_dir` into `target`.
@@ -35,9 +33,16 @@ pub enum Pending {
         target: PathBuf,
     },
     Delete(Vec<DeleteTarget>),
+    /// `:mv <new_name>`: rename the entry `name` at `from` to `to`.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        name: String,
+        new_name: String,
+    },
 }
 
-/// OK/Cancel dialog showing a shortcut's action, sources and target.
+/// OK/Cancel dialog showing a command's action, sources and target.
 #[derive(Debug)]
 pub struct Confirm {
     pub pending: Pending,
@@ -61,6 +66,7 @@ impl Confirm {
         match &self.pending {
             Pending::Job { kind, .. } => kind.verb(),
             Pending::Delete(_) => "Delete",
+            Pending::Rename { .. } => "Rename",
         }
     }
 
