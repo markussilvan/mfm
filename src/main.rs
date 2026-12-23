@@ -68,6 +68,13 @@ fn main() -> Result<()> {
     let mut app = App::new(&left, &right)?;
     app.confirm_commands = config.confirm_commands.unwrap_or(true);
     app.confirm_shortcuts = config.confirm_shortcuts.unwrap_or(true);
+    app.commands = config::custom_commands(&config, app::BUILTIN_COMMANDS).map_err(|e| {
+        let file = config_path
+            .as_deref()
+            .map(ui::display_path)
+            .unwrap_or_default();
+        eyre!("config {file}: {e}")
+    })?;
     if !problems.is_empty() {
         app.message = Some(Message::Error(problems.join("; ")));
     }

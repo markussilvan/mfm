@@ -7,13 +7,15 @@
 //!   "left_dir": "~/work",
 //!   "right_dir": "/tmp",
 //!   "confirm_commands": true,
-//!   "confirm_shortcuts": false
+//!   "confirm_shortcuts": false,
+//!   "commands": { "nvim": "!nvim %" }
 //! }
 //! ```
 //!
 //! Every setting is optional. Unknown keys are an error, so typos don't go
 //! unnoticed.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -29,6 +31,40 @@ pub struct Config {
     pub confirm_commands: Option<bool>,
     /// Ask OK/Cancel before the `c`, `m`, `d` and Delete shortcuts (default true).
     pub confirm_shortcuts: Option<bool>,
+    /// Custom commands: name → command line (without the leading `:`).
+    #[serde(default)]
+    pub commands: BTreeMap<String, String>,
+}
+
+/// Check the custom commands and return them with any leading `:` removed
+/// from their definitions. Names must be letters, digits, `-` and `_`, and may
+/// not shadow a built-in command.
+pub fn custom_commands(
+    config: &Config,
+    builtins: &[&str],
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (name, definition) in &config.commands {
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+        if !valid {
+            return Err(format!(
+                "command name {name:?} may only contain letters, digits, - and _"
+            ));
+        }
+        if builtins.contains(&name.as_str()) {
+            return Err(format!("command {name:?} is a built-in command"));
+        }
+        let definition = definition.trim();
+        let definition = definition.strip_prefix(':').unwrap_or(definition).trim();
+        if definition.is_empty() {
+            return Err(format!("command {name:?} has an empty definition"));
+        }
+        out.insert(name.clone(), definition.to_string());
+    }
+    Ok(out)
 }
 
 /// The candidate config files, in the order they are looked up. `xdg` is
@@ -105,6 +141,26 @@ mod tests {
         assert!(parse(r#"{"left": "x"}"#).is_err()); // unknown key
         assert!(parse(r#"{"left_dir": 1}"#).is_err());
         assert!(parse("{").is_err());
+    }
+
+    #[test]
+    fn custom_command_rules() {
+        let builtins = ["cp", "q"];
+        let check = |json: &str| custom_commands(&parse(json).unwrap(), &builtins);
+        assert!(parse("{}").unwrap().commands.is_empty());
+        let ok = check(r#"{"commands": {"nvim": "!nvim %", "go-up_2": " :cd .. "}}"#).unwrap();
+        assert_eq!(ok["nvim"], "!nvim %");
+        assert_eq!(ok["go-up_2"], "cd ..");
+        for bad in [
+            r#"{"commands": {"cp": "!cp"}}"#,
+            r#"{"commands": {"a b": "!ls"}}"#,
+            r#"{"commands": {"": "!ls"}}"#,
+            r#"{"commands": {"!x": "!ls"}}"#,
+            r#"{"commands": {"x": " : "}}"#,
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
+        assert!(parse(r#"{"commands": {"x": 1}}"#).is_err());
     }
 
     #[test]

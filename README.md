@@ -27,7 +27,12 @@ Every setting is optional:
   "left_dir": "~/work",
   "right_dir": "/tmp",
   "confirm_commands": true,
-  "confirm_shortcuts": false
+  "confirm_shortcuts": false,
+  "commands": {
+    "nvim": "!nvim %",
+    "size": "!du -sh % | sort -h",
+    "work": "cd ~/work"
+  }
 }
 ```
 
@@ -37,10 +42,17 @@ Every setting is optional:
 | `right_dir`         | Directory the right panel opens at startup                              | same as the left panel |
 | `confirm_commands`  | Ask OK/Cancel before `:cp`, `:mv` and `:rm` typed on the command line | `true`  |
 | `confirm_shortcuts` | Ask OK/Cancel before the `c`, `m`, `d` and `Delete` shortcuts           | `true`  |
+| `commands`          | Custom commands, see below                                              | none    |
 
 - With a confirmation turned off, `:rm` (or `d`) deletes non-empty directories
   recursively without asking. The "files exist" dialog of a copy or move is
   still shown, since it asks what to do rather than whether to go ahead.
+- **Custom commands:** each entry of `commands` defines `:name` as a command
+  line, written without the leading `:`. Any arguments are appended, so with
+  the example above `:nvim -O` runs `:!nvim % -O`. A definition can be any
+  command line (`!…`, `cd …`, `cp -t …`), but not another custom command.
+  Names may contain letters, digits, `-` and `_`, and can't replace a built-in
+  command. The help view lists your custom commands.
 - `~` means your home directory, and other relative paths are relative to the
   directory mfm is started in.
 - Directories given on the command line take precedence.

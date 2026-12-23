@@ -103,11 +103,12 @@ pub struct HelpView {
 }
 
 impl HelpView {
-    pub fn new() -> Self {
+    /// A help view of `len` lines (corrected on every render).
+    pub fn new(len: usize) -> Self {
         Self {
             scroll: 0,
             page: 10,
-            len: crate::help::lines().len(),
+            len,
         }
     }
 
@@ -284,7 +285,7 @@ mod tests {
 
     #[test]
     fn help_scrolls_and_closes() {
-        let mut h = HelpView::new();
+        let mut h = HelpView::new(crate::help::lines(&Default::default()).len());
         h.page = 5;
         assert!(h.len > 5);
         h.handle_key(key(KeyCode::Char('k')));

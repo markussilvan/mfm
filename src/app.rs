@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,8 @@ pub struct App {
     pub confirm_shortcuts: bool,
     /// Whether the command being executed came from a shortcut key.
     via_shortcut: bool,
+    /// Custom commands from the config file: name → command line.
+    pub commands: BTreeMap<String, String>,
     /// An expanded `:!` command for the event loop to run, with the active
     /// and other panel's directories.
     shell_request: Option<ShellRequest>,
@@ -74,6 +77,7 @@ impl App {
             confirm_commands: true,
             confirm_shortcuts: true,
             via_shortcut: false,
+            commands: BTreeMap::new(),
             shell_request: None,
             last_shell: None,
             quit: false,
@@ -256,7 +260,7 @@ impl App {
             }
             KeyCode::Tab | KeyCode::BackTab => self.active = 1 - self.active,
             KeyCode::Char('M') => self.open_rename_many("*", ""),
-            KeyCode::Char('?') | KeyCode::F(1) => self.open_dialog(Dialog::Help(HelpView::new())),
+            KeyCode::Char('?') | KeyCode::F(1) => self.open_help(),
             _ => self.handle_panel_key(key.code),
         }
     }
@@ -405,8 +409,35 @@ impl App {
         }
     }
 
+    fn open_help(&mut self) {
+        let len = crate::help::lines(&self.commands).len();
+        self.open_dialog(Dialog::Help(HelpView::new(len)));
+    }
+
     /// Execute an ex-style command (without the leading `:`).
+    /// Custom commands from the config file are expanded here: `:name args`
+    /// runs the definition with ` args` appended.
     fn execute(&mut self, line: &str) {
+        let (cmd, arg) = match line.split_once(char::is_whitespace) {
+            Some((cmd, arg)) => (cmd, arg.trim()),
+            None => (line, ""),
+        };
+        match self.commands.get(cmd) {
+            Some(definition) => {
+                let mut expanded = definition.clone();
+                if !arg.is_empty() {
+                    expanded.push(' ');
+                    expanded.push_str(arg);
+                }
+                self.execute_builtin(&expanded);
+            }
+            None => self.execute_builtin(line),
+        }
+    }
+
+    /// Execute a built-in command; custom commands are not looked up again,
+    /// so they can't loop.
+    fn execute_builtin(&mut self, line: &str) {
         if let Some(cmd) = line.trim_start().strip_prefix('!') {
             return self.shell(cmd.trim());
         }
@@ -433,7 +464,7 @@ impl App {
                 }
             }
             "mv" | "move" | "rename" => self.mv(arg),
-            "help" | "h" => self.open_dialog(Dialog::Help(HelpView::new())),
+            "help" | "h" => self.open_help(),
             "rename-many" | "mmv" => {
                 // `:mmv [MATCH [TEMPLATE]]` – the template may contain spaces.
                 let (pattern, template) = arg.split_once(' ').unwrap_or((arg, ""));
@@ -814,6 +845,31 @@ impl App {
         self.active_panel().cwd.join(arg)
     }
 }
+
+/// Names of the built-in commands, which custom commands may not reuse. Keep
+/// in sync with `App::execute_builtin`.
+pub const BUILTIN_COMMANDS: &[&str] = &[
+    "q",
+    "qa",
+    "quit",
+    "q!",
+    "qa!",
+    "cd",
+    "mkdir",
+    "md",
+    "cp",
+    "copy",
+    "mv",
+    "move",
+    "rename",
+    "help",
+    "h",
+    "rename-many",
+    "mmv",
+    "rm",
+    "delete",
+    "del",
+];
 
 /// A `:!` command waiting to be run by the event loop.
 #[derive(Debug, PartialEq)]
@@ -1531,6 +1587,45 @@ mod tests {
 
     fn canon(p: &Path) -> PathBuf {
         std::fs::canonicalize(p).unwrap()
+    }
+
+    #[test]
+    fn custom_commands_expand_with_arguments() {
+        let (_tmp, src, _dst, mut app) = copy_fixture();
+        app.commands = [("nvim", "!nvim %"), ("up", "cd .."), ("again", "nvim")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        select(&mut app, "a.txt");
+        type_command(&mut app, "nvim");
+        assert_eq!(app.shell_request.take().unwrap().command, "nvim 'a.txt'");
+        type_command(&mut app, "nvim -O");
+        assert_eq!(app.shell_request.take().unwrap().command, "nvim 'a.txt' -O");
+        assert_eq!(app.last_shell.as_deref(), Some("nvim % -O"));
+
+        // A custom command can't call another one.
+        type_command(&mut app, "again");
+        assert!(app.shell_request.is_none());
+        assert!(matches!(&app.message, Some(Message::Error(m)) if m == "Not a command: nvim"));
+        type_command(&mut app, "nope");
+        assert!(matches!(&app.message, Some(Message::Error(m)) if m == "Not a command: nope"));
+
+        type_command(&mut app, "up");
+        assert_eq!(app.active_panel().cwd, canon(src.parent().unwrap()));
+    }
+
+    #[test]
+    fn builtin_command_list_is_complete() {
+        // Every listed name is handled by execute_builtin (none is "Not a command").
+        let tmp = tempfile::tempdir().unwrap();
+        for name in BUILTIN_COMMANDS {
+            let mut app = app_in(&tmp);
+            app.execute_builtin(name);
+            assert!(
+                !matches!(&app.message, Some(Message::Error(m)) if m.starts_with("Not a command")),
+                "{name}"
+            );
+        }
     }
 
     #[test]

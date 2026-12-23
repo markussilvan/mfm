@@ -1,5 +1,7 @@
 //! Contents of the help view (`?`, `F1`, `:help`).
 
+use std::collections::BTreeMap;
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -108,26 +110,34 @@ const RENAME: &[(&str, &str)] = &[
     ),
 ];
 
-/// All lines of the help text.
-pub fn lines() -> Vec<Line<'static>> {
+/// All lines of the help text, including the user's custom commands.
+pub fn lines(custom: &BTreeMap<String, String>) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = INTRO.iter().map(|l| Line::from(*l)).collect();
-    section(&mut out, "Keys", KEYS);
-    section(&mut out, "Commands", COMMANDS);
-    section(&mut out, "Command-line editing", EDITING);
-    section(&mut out, "Rename many (M, :mmv)", RENAME);
+    section(&mut out, "Keys", KEYS.iter().copied());
+    section(&mut out, "Commands", COMMANDS.iter().copied());
+    if !custom.is_empty() {
+        let rows: Vec<(String, &str)> = custom
+            .iter()
+            .map(|(name, def)| (format!(":{name}"), def.as_str()))
+            .collect();
+        section(&mut out, "Custom commands (config file)", rows);
+    }
+    section(&mut out, "Command-line editing", EDITING.iter().copied());
+    section(&mut out, "Rename many (M, :mmv)", RENAME.iter().copied());
     out
 }
 
-fn section(
+fn section<K: AsRef<str>, D: AsRef<str>>(
     out: &mut Vec<Line<'static>>,
     title: &'static str,
-    rows: &[(&'static str, &'static str)],
+    rows: impl IntoIterator<Item = (K, D)>,
 ) {
+    let rows: Vec<(K, D)> = rows.into_iter().collect();
     let heading = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
     let key = Style::new().fg(Color::Yellow);
     let width = rows
         .iter()
-        .map(|(k, _)| k.chars().count())
+        .map(|(k, _)| k.as_ref().chars().count())
         .max()
         .unwrap_or(0)
         + 2;
@@ -135,8 +145,8 @@ fn section(
     out.push(Line::styled(title, heading));
     for (k, desc) in rows {
         out.push(Line::from(vec![
-            Span::styled(format!("  {k:<width$}"), key),
-            Span::raw(*desc),
+            Span::styled(format!("  {:<width$}", k.as_ref()), key),
+            Span::raw(desc.as_ref().to_string()),
         ]));
     }
 }
