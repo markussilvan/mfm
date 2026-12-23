@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::keys::Key;
+
 const INTRO: &[&str] = &[
     "mfm is a two-panel terminal file manager in the spirit of Midnight Commander,",
     "with Vim-style keys and a `:` command line. Each panel browses a directory",
@@ -111,7 +113,10 @@ const RENAME: &[(&str, &str)] = &[
 ];
 
 /// All lines of the help text, including the user's custom commands.
-pub fn lines(custom: &BTreeMap<String, String>) -> Vec<Line<'static>> {
+pub fn lines(
+    custom: &BTreeMap<String, String>,
+    keys: &BTreeMap<Key, String>,
+) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = INTRO.iter().map(|l| Line::from(*l)).collect();
     section(&mut out, "Keys", KEYS.iter().copied());
     section(&mut out, "Commands", COMMANDS.iter().copied());
@@ -121,6 +126,13 @@ pub fn lines(custom: &BTreeMap<String, String>) -> Vec<Line<'static>> {
             .map(|(name, def)| (format!(":{name}"), def.as_str()))
             .collect();
         section(&mut out, "Custom commands (config file)", rows);
+    }
+    if !keys.is_empty() {
+        let rows: Vec<(String, String)> = keys
+            .iter()
+            .map(|(key, line)| (key.to_string(), format!(":{line}")))
+            .collect();
+        section(&mut out, "Custom keys (config file)", rows);
     }
     section(&mut out, "Command-line editing", EDITING.iter().copied());
     section(&mut out, "Rename many (M, :mmv)", RENAME.iter().copied());

@@ -8,7 +8,8 @@
 //!   "right_dir": "/tmp",
 //!   "confirm_commands": true,
 //!   "confirm_shortcuts": false,
-//!   "commands": { "nvim": "!nvim %" }
+//!   "commands": { "nvim": "!nvim %" },
+//!   "keys": { "e": "nvim", "F5": "!make" }
 //! }
 //! ```
 //!
@@ -19,6 +20,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+use crate::keys::Key;
 
 #[derive(Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +37,35 @@ pub struct Config {
     /// Custom commands: name → command line (without the leading `:`).
     #[serde(default)]
     pub commands: BTreeMap<String, String>,
+    /// Key bindings: key name → command line (without the leading `:`).
+    #[serde(default)]
+    pub keys: BTreeMap<String, String>,
+}
+
+/// Strip whitespace and a leading `:` from a configured command line.
+fn command_line(line: &str) -> &str {
+    let line = line.trim();
+    line.strip_prefix(':').unwrap_or(line).trim()
+}
+
+/// Parse the key bindings. Keys mfm already uses (`reserved`) can't be bound,
+/// and two names for the same key (`C-x`, `Ctrl-x`) are an error.
+pub fn key_bindings(config: &Config, reserved: &[Key]) -> Result<BTreeMap<Key, String>, String> {
+    let mut out = BTreeMap::new();
+    for (name, line) in &config.keys {
+        let key = Key::parse(name)?;
+        if reserved.contains(&key) {
+            return Err(format!("key {name:?} is already used by mfm"));
+        }
+        let line = command_line(line);
+        if line.is_empty() {
+            return Err(format!("key {name:?} has an empty command"));
+        }
+        if out.insert(key, line.to_string()).is_some() {
+            return Err(format!("key {name:?} is bound twice"));
+        }
+    }
+    Ok(out)
 }
 
 /// Check the custom commands and return them with any leading `:` removed
@@ -57,8 +89,7 @@ pub fn custom_commands(
         if builtins.contains(&name.as_str()) {
             return Err(format!("command {name:?} is a built-in command"));
         }
-        let definition = definition.trim();
-        let definition = definition.strip_prefix(':').unwrap_or(definition).trim();
+        let definition = command_line(definition);
         if definition.is_empty() {
             return Err(format!("command {name:?} has an empty definition"));
         }
@@ -161,6 +192,25 @@ mod tests {
             assert!(check(bad).is_err(), "{bad}");
         }
         assert!(parse(r#"{"commands": {"x": 1}}"#).is_err());
+    }
+
+    #[test]
+    fn key_binding_rules() {
+        let reserved = [Key::Char('q'), Key::F(1)];
+        let check = |json: &str| key_bindings(&parse(json).unwrap(), &reserved);
+        let ok = check(r#"{"keys": {"e": "nvim", "F5": ":!make", "Ctrl-s": "size"}}"#).unwrap();
+        assert_eq!(ok[&Key::Char('e')], "nvim");
+        assert_eq!(ok[&Key::F(5)], "!make");
+        assert_eq!(ok[&Key::Ctrl('s')], "size");
+        for bad in [
+            r#"{"keys": {"q": "!ls"}}"#,
+            r#"{"keys": {"f1": "!ls"}}"#,
+            r#"{"keys": {"Hyper-x": "!ls"}}"#,
+            r#"{"keys": {"e": ""}}"#,
+            r#"{"keys": {"C-x": "a", "Ctrl-x": "b"}}"#,
+        ] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

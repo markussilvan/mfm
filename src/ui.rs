@@ -37,7 +37,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             render_confirm(frame, c, &source_dir, panels_area);
         }
         Some(Dialog::RenameMany(d)) => render_rename_many(frame, d, panels_area),
-        Some(Dialog::Help(h)) => render_help(frame, h, &app.commands, panels_area),
+        Some(Dialog::Help(h)) => {
+            render_help(frame, h, &app.commands, &app.key_bindings, panels_area)
+        }
         Some(Dialog::CopyConflicts { conflicts, target }) => {
             render_copy_conflicts(frame, verb, conflicts, target, panels_area)
         }
@@ -238,9 +240,10 @@ fn render_help(
     frame: &mut Frame,
     h: &mut HelpView,
     commands: &std::collections::BTreeMap<String, String>,
+    keys: &std::collections::BTreeMap<crate::keys::Key, String>,
     area: Rect,
 ) {
-    let lines = crate::help::lines(commands);
+    let lines = crate::help::lines(commands, keys);
     let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
     let popup = centered(area, content_width + 4, lines.len() as u16 + 3);
 

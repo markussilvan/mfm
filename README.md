@@ -32,6 +32,11 @@ Every setting is optional:
     "nvim": "!nvim %",
     "size": "!du -sh % | sort -h",
     "work": "cd ~/work"
+  },
+  "keys": {
+    "e": "nvim",
+    "F5": "!make",
+    "Ctrl-s": "size"
   }
 }
 ```
@@ -43,6 +48,7 @@ Every setting is optional:
 | `confirm_commands`  | Ask OK/Cancel before `:cp`, `:mv` and `:rm` typed on the command line | `true`  |
 | `confirm_shortcuts` | Ask OK/Cancel before the `c`, `m`, `d` and `Delete` shortcuts           | `true`  |
 | `commands`          | Custom commands, see below                                              | none    |
+| `keys`              | Key bindings for commands, see below                                    | none    |
 
 - With a confirmation turned off, `:rm` (or `d`) deletes non-empty directories
   recursively without asking. The "files exist" dialog of a copy or move is
@@ -53,6 +59,13 @@ Every setting is optional:
   command line (`!…`, `cd …`, `cp -t …`), but not another custom command.
   Names may contain letters, digits, `-` and `_`, and can't replace a built-in
   command. The help view lists your custom commands.
+- **Key bindings:** each entry of `keys` binds a key to a command line, which
+  may be a custom command (`"e": "nvim"`) or any other command (`"F5": "!make"`).
+  Keys are a single character (case matters, so `e` and `E` differ), `F2`–`F12`,
+  `Ctrl-x` or `Alt-x`. Keys mfm already uses (`q`, `c`, `d`, `m`, `M`, `:`, `?`,
+  `h`, `j`, `k`, `l`, `g`, `G`, `r`, `.`, Space, `F1`, `Ctrl-c`) can't be rebound.
+  Bound keys count as shortcuts, so `confirm_shortcuts` applies, and the help
+  view lists them.
 - `~` means your home directory, and other relative paths are relative to the
   directory mfm is started in.
 - Directories given on the command line take precedence.

@@ -11,6 +11,7 @@ use crate::copy::{self, Report};
 use crate::dialog::{Confirm, Dialog, HelpView, Outcome, Pending, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
 use crate::job::{CopyJob, Decision, JobEvent, JobKind};
+use crate::keys::Key;
 use crate::ops::{self, DeleteTarget};
 use crate::panel::Panel;
 use crate::rename::{self, Glob};
@@ -55,6 +56,8 @@ pub struct App {
     via_shortcut: bool,
     /// Custom commands from the config file: name → command line.
     pub commands: BTreeMap<String, String>,
+    /// Keys bound to command lines in the config file.
+    pub key_bindings: BTreeMap<Key, String>,
     /// An expanded `:!` command for the event loop to run, with the active
     /// and other panel's directories.
     shell_request: Option<ShellRequest>,
@@ -78,6 +81,7 @@ impl App {
             confirm_shortcuts: true,
             via_shortcut: false,
             commands: BTreeMap::new(),
+            key_bindings: BTreeMap::new(),
             shell_request: None,
             last_shell: None,
             quit: false,
@@ -234,6 +238,11 @@ impl App {
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
+        // Keys bound in the config file run like shortcuts.
+        if let Some(line) = Key::from_event(&key).and_then(|k| self.key_bindings.get(&k)) {
+            let line = line.clone();
+            return self.shortcut(&line);
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if key.code == KeyCode::Char('c') {
                 // Force quit; a running copy is cancelled on the way out.
@@ -410,7 +419,7 @@ impl App {
     }
 
     fn open_help(&mut self) {
-        let len = crate::help::lines(&self.commands).len();
+        let len = crate::help::lines(&self.commands, &self.key_bindings).len();
         self.open_dialog(Dialog::Help(HelpView::new(len)));
     }
 
@@ -869,6 +878,29 @@ pub const BUILTIN_COMMANDS: &[&str] = &[
     "rm",
     "delete",
     "del",
+];
+
+/// Keys mfm uses in normal mode, which the config file may not rebind. Keep
+/// in sync with `App::handle_normal_key` and `App::handle_panel_key`.
+pub const RESERVED_KEYS: &[Key] = &[
+    Key::Char('q'),
+    Key::Char('c'),
+    Key::Char('d'),
+    Key::Char('m'),
+    Key::Char('M'),
+    Key::Char(':'),
+    Key::Char('?'),
+    Key::Char('h'),
+    Key::Char('j'),
+    Key::Char('k'),
+    Key::Char('l'),
+    Key::Char('g'),
+    Key::Char('G'),
+    Key::Char('r'),
+    Key::Char('.'),
+    Key::Char(' '),
+    Key::F(1),
+    Key::Ctrl('c'),
 ];
 
 /// A `:!` command waiting to be run by the event loop.
@@ -1612,6 +1644,75 @@ mod tests {
 
         type_command(&mut app, "up");
         assert_eq!(app.active_panel().cwd, canon(src.parent().unwrap()));
+    }
+
+    #[test]
+    fn bound_keys_run_commands() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        app.commands.insert("nvim".into(), "!nvim %".into());
+        app.key_bindings = [
+            (Key::Char('e'), "nvim"),
+            (Key::F(5), "cp"),
+            (Key::Ctrl('u'), "cd .."),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k, v.to_string()))
+        .collect();
+        select(&mut app, "a.txt");
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.shell_request.take().unwrap().command, "nvim 'a.txt'");
+
+        // Bound keys are shortcuts, so confirm_shortcuts applies.
+        app.handle_key(key(KeyCode::F(5)));
+        assert!(matches!(app.dialog, Some(Dialog::Confirm(_))));
+        app.handle_key(key(KeyCode::Esc));
+        app.confirm_shortcuts = false;
+        app.handle_key(key(KeyCode::F(5)));
+        wait_done(&mut app);
+        assert_eq!(listing(&dst), ["a.txt"]);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.active_panel().cwd, canon(src.parent().unwrap()));
+        // Unbound keys still do their usual thing.
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.active_panel().selected_index(), 1);
+    }
+
+    #[test]
+    fn reserved_keys_are_handled() {
+        // Every reserved key changes some visible state in normal mode.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("sub")).unwrap();
+        std::fs::write(tmp.path().join("f"), "").unwrap();
+        let state = |a: &App| {
+            format!(
+                "{:?} {:?} {} {} {:?} {} {} {}",
+                a.mode,
+                a.message,
+                a.dialog.is_some(),
+                a.quit,
+                a.active_panel().cwd,
+                a.active_panel().selected_index(),
+                a.active_panel().show_hidden,
+                a.active_panel().marked_count(),
+            )
+        };
+        for &k in RESERVED_KEYS {
+            let mut app = app_in(&tmp);
+            select(&mut app, "sub"); // a middle entry, so j, k, g and G all move
+            let event = match k {
+                Key::Char(c) => key(KeyCode::Char(c)),
+                Key::F(n) => key(KeyCode::F(n)),
+                Key::Ctrl(c) => KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+                Key::Alt(c) => KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT),
+            };
+            let before = state(&app);
+            app.handle_key(event);
+            // `r` (refresh) leaves no visible trace.
+            if k != Key::Char('r') {
+                assert_ne!(state(&app), before, "{k}");
+            }
+        }
     }
 
     #[test]

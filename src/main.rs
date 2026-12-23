@@ -6,6 +6,7 @@ mod dialog;
 mod entry;
 mod help;
 mod job;
+mod keys;
 mod ops;
 mod panel;
 mod rename;
@@ -68,13 +69,15 @@ fn main() -> Result<()> {
     let mut app = App::new(&left, &right)?;
     app.confirm_commands = config.confirm_commands.unwrap_or(true);
     app.confirm_shortcuts = config.confirm_shortcuts.unwrap_or(true);
-    app.commands = config::custom_commands(&config, app::BUILTIN_COMMANDS).map_err(|e| {
+    let config_error = |e: String| {
         let file = config_path
             .as_deref()
             .map(ui::display_path)
             .unwrap_or_default();
         eyre!("config {file}: {e}")
-    })?;
+    };
+    app.commands = config::custom_commands(&config, app::BUILTIN_COMMANDS).map_err(config_error)?;
+    app.key_bindings = config::key_bindings(&config, app::RESERVED_KEYS).map_err(config_error)?;
     if !problems.is_empty() {
         app.message = Some(Message::Error(problems.join("; ")));
     }

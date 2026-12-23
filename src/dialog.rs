@@ -285,7 +285,8 @@ mod tests {
 
     #[test]
     fn help_scrolls_and_closes() {
-        let mut h = HelpView::new(crate::help::lines(&Default::default()).len());
+        let mut h =
+            HelpView::new(crate::help::lines(&Default::default(), &Default::default()).len());
         h.page = 5;
         assert!(h.len > 5);
         h.handle_key(key(KeyCode::Char('k')));
