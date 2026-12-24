@@ -1,5 +1,6 @@
 mod app;
 mod cmdline;
+mod commands;
 mod config;
 mod copy;
 mod dialog;
@@ -24,8 +25,12 @@ fn main() -> Result<()> {
     color_eyre::install()?;
 
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if args.iter().any(|a| a == "--default-config") {
+        println!("{}", config::default_config_json());
+        return Ok(());
+    }
     if args.len() > 2 {
-        bail!("usage: mfm [LEFT_DIR] [RIGHT_DIR]");
+        bail!("usage: mfm [LEFT_DIR] [RIGHT_DIR]\n       mfm --default-config");
     }
     let cwd = std::env::current_dir()?;
     let home = home_dir();
@@ -76,8 +81,9 @@ fn main() -> Result<()> {
             .unwrap_or_default();
         eyre!("config {file}: {e}")
     };
-    app.commands = config::custom_commands(&config, app::BUILTIN_COMMANDS).map_err(config_error)?;
-    app.key_bindings = config::key_bindings(&config, app::RESERVED_KEYS).map_err(config_error)?;
+    app.commands = config::custom_commands(&config).map_err(config_error)?;
+    app.key_bindings = config::key_bindings(&config).map_err(config_error)?;
+    config::validate(&app.commands, &app.key_bindings).map_err(config_error)?;
     if !problems.is_empty() {
         app.message = Some(Message::Error(problems.join("; ")));
     }

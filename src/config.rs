@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::commands::{BUILTIN_PREFIX, Builtin, Cmd, DEFAULT_KEYS, first_word, lookup};
 use crate::keys::Key;
 
 #[derive(Debug, Default, Deserialize, PartialEq)]
@@ -37,44 +38,59 @@ pub struct Config {
     /// Custom commands: name → command line (without the leading `:`).
     #[serde(default)]
     pub commands: BTreeMap<String, String>,
-    /// Key bindings: key name → command line (without the leading `:`).
+    /// Key bindings on top of the defaults: key name → command line (without
+    /// the leading `:`), or `null` to unbind the key.
     #[serde(default)]
-    pub keys: BTreeMap<String, String>,
+    pub keys: BTreeMap<String, Option<String>>,
+    /// Start from the default keymap (default true).
+    pub default_keys: Option<bool>,
 }
 
-/// Strip whitespace and a leading `:` from a configured command line.
+/// Strip leading whitespace and a leading `:` from a configured command line.
+/// Trailing whitespace is kept, for `command-mode cp `.
 fn command_line(line: &str) -> &str {
-    let line = line.trim();
-    line.strip_prefix(':').unwrap_or(line).trim()
+    let line = line.trim_start();
+    line.strip_prefix(':').unwrap_or(line).trim_start()
 }
 
-/// Parse the key bindings. Keys mfm already uses (`reserved`) can't be bound,
-/// and two names for the same key (`C-x`, `Ctrl-x`) are an error.
-pub fn key_bindings(config: &Config, reserved: &[Key]) -> Result<BTreeMap<Key, String>, String> {
+/// The effective keymap: the default keys (unless `default_keys` is false)
+/// with the config's `keys` applied on top; `null` unbinds a key. Two names
+/// for the same key (`C-x`, `Ctrl-x`) are an error.
+pub fn key_bindings(config: &Config) -> Result<BTreeMap<Key, String>, String> {
     let mut out = BTreeMap::new();
+    if config.default_keys.unwrap_or(true) {
+        for (name, line) in DEFAULT_KEYS {
+            out.insert(Key::parse(name)?, line.to_string());
+        }
+    }
+    let mut seen = BTreeMap::new();
     for (name, line) in &config.keys {
         let key = Key::parse(name)?;
-        if reserved.contains(&key) {
-            return Err(format!("key {name:?} is already used by mfm"));
+        if let Some(other) = seen.insert(key, name) {
+            return Err(format!("keys {other:?} and {name:?} are the same key"));
         }
-        let line = command_line(line);
-        if line.is_empty() {
-            return Err(format!("key {name:?} has an empty command"));
-        }
-        if out.insert(key, line.to_string()).is_some() {
-            return Err(format!("key {name:?} is bound twice"));
+        match line {
+            None => {
+                out.remove(&key);
+            }
+            Some(line) => {
+                let line = command_line(line);
+                if line.trim().is_empty() {
+                    return Err(format!(
+                        "key {name:?} has an empty command (use null to unbind)"
+                    ));
+                }
+                out.insert(key, line.to_string());
+            }
         }
     }
     Ok(out)
 }
 
 /// Check the custom commands and return them with any leading `:` removed
-/// from their definitions. Names must be letters, digits, `-` and `_`, and may
-/// not shadow a built-in command.
-pub fn custom_commands(
-    config: &Config,
-    builtins: &[&str],
-) -> Result<BTreeMap<String, String>, String> {
+/// from their definitions. Names must be letters, digits, `-` and `_`. They
+/// may override built-in commands, except `builtin` itself.
+pub fn custom_commands(config: &Config) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     for (name, definition) in &config.commands {
         let valid = !name.is_empty()
@@ -86,16 +102,62 @@ pub fn custom_commands(
                 "command name {name:?} may only contain letters, digits, - and _"
             ));
         }
-        if builtins.contains(&name.as_str()) {
-            return Err(format!("command {name:?} is a built-in command"));
+        if name == BUILTIN_PREFIX {
+            return Err(format!("{BUILTIN_PREFIX:?} can't be redefined"));
         }
         let definition = command_line(definition);
-        if definition.is_empty() {
+        if definition.trim().is_empty() {
             return Err(format!("command {name:?} has an empty definition"));
         }
         out.insert(name.clone(), definition.to_string());
     }
     Ok(out)
+}
+
+/// The built-in a command line runs directly: `!…` is `None`, as is an
+/// unknown command. `builtin NAME` is NAME.
+fn builtin_of(line: &str) -> Result<Option<&'static Builtin>, String> {
+    let word = first_word(line);
+    if word == "!" {
+        return Ok(None);
+    }
+    let word = if word == BUILTIN_PREFIX {
+        first_word(line.trim_start()[BUILTIN_PREFIX.len()..].trim_start())
+    } else {
+        word
+    };
+    lookup(word)
+        .map(Some)
+        .ok_or_else(|| format!("{word:?} is not a built-in command"))
+}
+
+/// Check that every key and custom command runs something that exists, and
+/// that some key opens command mode. Custom definitions may only run
+/// built-in commands (or `!` shell commands), so they can't loop.
+pub fn validate(
+    commands: &BTreeMap<String, String>,
+    keys: &BTreeMap<Key, String>,
+) -> Result<(), String> {
+    for (name, definition) in commands {
+        builtin_of(definition).map_err(|e| format!("command {name:?}: {e}"))?;
+    }
+    let mut command_mode = false;
+    for (key, line) in keys {
+        // A key runs a custom command if one has that name, else a built-in.
+        let custom = commands
+            .get(first_word(line))
+            .filter(|_| !line.trim_start().starts_with('!'));
+        let builtin = match custom {
+            Some(definition) => builtin_of(definition),
+            None => builtin_of(line),
+        }
+        .map_err(|e| format!("key {:?}: {e}", key.to_string()))?;
+        command_mode |= builtin.is_some_and(|b| b.cmd == Cmd::CommandMode);
+    }
+    if !command_mode {
+        return Err("no key runs command-mode, so commands couldn't be typed".into());
+    }
+    Ok(())
 }
 
 /// The candidate config files, in the order they are looked up. `xdg` is
@@ -155,9 +217,35 @@ pub fn expand(path: &str, home: Option<&Path>, cwd: &Path) -> PathBuf {
     }
 }
 
+/// The default keymap as a config file, for `mfm --default-config`. Written
+/// by hand to keep the keys in their grouped order.
+pub fn default_config_json() -> String {
+    let quote = |s: &str| serde_json::to_string(s).expect("strings serialize");
+    let keys: Vec<String> = DEFAULT_KEYS
+        .iter()
+        .map(|(key, line)| format!("    {}: {}", quote(key), quote(line)))
+        .collect();
+    format!(
+        "{{\n  \"confirm_commands\": true,\n  \"confirm_shortcuts\": true,\n  \"commands\": {{}},\n  \"keys\": {{\n{}\n  }}\n}}",
+        keys.join(",\n")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::NamedKey;
+
+    #[test]
+    fn default_config_round_trips() {
+        let c = parse(&default_config_json()).unwrap();
+        let keys = key_bindings(&Config {
+            default_keys: Some(false),
+            ..c
+        })
+        .unwrap();
+        assert_eq!(keys, key_bindings(&Config::default()).unwrap());
+    }
 
     #[test]
     fn parses_optional_settings() {
@@ -176,14 +264,16 @@ mod tests {
 
     #[test]
     fn custom_command_rules() {
-        let builtins = ["cp", "q"];
-        let check = |json: &str| custom_commands(&parse(json).unwrap(), &builtins);
+        let check = |json: &str| custom_commands(&parse(json).unwrap());
         assert!(parse("{}").unwrap().commands.is_empty());
-        let ok = check(r#"{"commands": {"nvim": "!nvim %", "go-up_2": " :cd .. "}}"#).unwrap();
+        let ok =
+            check(r#"{"commands": {"nvim": "!nvim %", "go-up_2": " :cd ..", "cp": "cp -t x"}}"#)
+                .unwrap();
         assert_eq!(ok["nvim"], "!nvim %");
         assert_eq!(ok["go-up_2"], "cd ..");
+        assert_eq!(ok["cp"], "cp -t x"); // overriding a built-in is fine
         for bad in [
-            r#"{"commands": {"cp": "!cp"}}"#,
+            r#"{"commands": {"builtin": "!ls"}}"#,
             r#"{"commands": {"a b": "!ls"}}"#,
             r#"{"commands": {"": "!ls"}}"#,
             r#"{"commands": {"!x": "!ls"}}"#,
@@ -195,22 +285,68 @@ mod tests {
     }
 
     #[test]
-    fn key_binding_rules() {
-        let reserved = [Key::Char('q'), Key::F(1)];
-        let check = |json: &str| key_bindings(&parse(json).unwrap(), &reserved);
-        let ok = check(r#"{"keys": {"e": "nvim", "F5": ":!make", "Ctrl-s": "size"}}"#).unwrap();
-        assert_eq!(ok[&Key::Char('e')], "nvim");
-        assert_eq!(ok[&Key::F(5)], "!make");
-        assert_eq!(ok[&Key::Ctrl('s')], "size");
+    fn keymap_starts_from_defaults() {
+        let keys = |json: &str| key_bindings(&parse(json).unwrap());
+        let defaults = keys("{}").unwrap();
+        assert_eq!(defaults.len(), DEFAULT_KEYS.len());
+        assert_eq!(defaults[&Key::Char('j')], "cursor-down");
+
+        let k = keys(r#"{"keys": {"e": "nvim", "j": "cursor-up", "d": null, "F5": ":!make"}}"#)
+            .unwrap();
+        assert_eq!(k[&Key::Char('e')], "nvim");
+        assert_eq!(k[&Key::Char('j')], "cursor-up");
+        assert!(!k.contains_key(&Key::Char('d')));
+        assert_eq!(k[&Key::F(5)], "!make");
+        assert_eq!(k[&Key::Named(NamedKey::Delete)], "rm"); // other defaults stay
+
+        let k = keys(r#"{"default_keys": false, "keys": {":": "command-mode cp "}}"#).unwrap();
+        assert_eq!(k.len(), 1);
+        assert_eq!(k[&Key::Char(':')], "command-mode cp "); // trailing space kept
+
         for bad in [
-            r#"{"keys": {"q": "!ls"}}"#,
-            r#"{"keys": {"f1": "!ls"}}"#,
             r#"{"keys": {"Hyper-x": "!ls"}}"#,
-            r#"{"keys": {"e": ""}}"#,
+            r#"{"keys": {"e": " "}}"#,
             r#"{"keys": {"C-x": "a", "Ctrl-x": "b"}}"#,
         ] {
-            assert!(check(bad).is_err(), "{bad}");
+            assert!(keys(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn validation() {
+        let run = |json: &str| {
+            let c = parse(json).unwrap();
+            validate(&custom_commands(&c).unwrap(), &key_bindings(&c).unwrap())
+        };
+        assert_eq!(run("{}"), Ok(()));
+        assert_eq!(
+            run(
+                r#"{"commands": {"cp": "cp -t x", "e": "!nvim %", "b": "builtin rm"},
+                    "keys": {"x": "e", "y": "builtin cp", "z": "!ls"}}"#
+            ),
+            Ok(())
+        );
+        for (json, want) in [
+            (r#"{"keys": {"x": "bogus-cmd"}}"#, "bogus-cmd"),
+            (r#"{"keys": {"x": "builtin nope"}}"#, "nope"),
+            (r#"{"commands": {"a": "nvim"}, "keys": {}}"#, "nvim"),
+            (r#"{"commands": {"a": "!x", "b": "a"}}"#, r#"command "b""#),
+            (r#"{"keys": {":": null}}"#, "command-mode"),
+            (
+                r#"{"default_keys": false, "keys": {"q": "q"}}"#,
+                "command-mode",
+            ),
+        ] {
+            let err = run(json).unwrap_err();
+            assert!(err.contains(want), "{json}: {err}");
+        }
+        // command-mode through a custom command counts.
+        assert_eq!(
+            run(
+                r#"{"default_keys": false, "commands": {"cmd": "command-mode"}, "keys": {";": "cmd"}}"#
+            ),
+            Ok(())
+        );
     }
 
     #[test]

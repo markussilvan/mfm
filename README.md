@@ -36,7 +36,9 @@ Every setting is optional:
   "keys": {
     "e": "nvim",
     "F5": "!make",
-    "Ctrl-s": "size"
+    "Ctrl-s": "size",
+    "x": "rm",
+    "d": null
   }
 }
 ```
@@ -46,35 +48,51 @@ Every setting is optional:
 | `left_dir`          | Directory the left panel opens at startup                               | current directory |
 | `right_dir`         | Directory the right panel opens at startup                              | same as the left panel |
 | `confirm_commands`  | Ask OK/Cancel before `:cp`, `:mv` and `:rm` typed on the command line | `true`  |
-| `confirm_shortcuts` | Ask OK/Cancel before the `c`, `m`, `d` and `Delete` shortcuts           | `true`  |
+| `confirm_shortcuts` | Ask OK/Cancel when a key runs `cp`, `mv` or `rm` (`c`, `m`, `d`, …)      | `true`  |
 | `commands`          | Custom commands, see below                                              | none    |
-| `keys`              | Key bindings for commands, see below                                    | none    |
+| `keys`              | Key bindings, applied on top of the default keys; see below             | none    |
+| `default_keys`      | Start from the [default keys](#keys); `false` starts from an empty keymap | `true`  |
 
 - With a confirmation turned off, `:rm` (or `d`) deletes non-empty directories
   recursively without asking. The "files exist" dialog of a copy or move is
   still shown, since it asks what to do rather than whether to go ahead.
 - **Custom commands:** each entry of `commands` defines `:name` as a command
   line, written without the leading `:`. Any arguments are appended, so with
-  the example above `:nvim -O` runs `:!nvim % -O`. A definition can be any
-  command line (`!…`, `cd …`, `cp -t …`), but not another custom command.
-  Names may contain letters, digits, `-` and `_`, and can't replace a built-in
-  command. The help view lists your custom commands.
-- **Key bindings:** each entry of `keys` binds a key to a command line, which
-  may be a custom command (`"e": "nvim"`) or any other command (`"F5": "!make"`).
-  Keys are a single character (case matters, so `e` and `E` differ), `F2`–`F12`,
-  `Ctrl-x` or `Alt-x`. Keys mfm already uses (`q`, `c`, `d`, `m`, `M`, `:`, `?`,
-  `h`, `j`, `k`, `l`, `g`, `G`, `r`, `.`, Space, `F1`, `Ctrl-c`) can't be rebound.
-  Bound keys count as shortcuts, so `confirm_shortcuts` applies, and the help
-  view lists them.
+  the example above `:nvim -O` runs `:!nvim % -O`. A definition can run a
+  built-in command (`cd …`, `cp -t …`) or a shell command (`!…`), but not
+  another custom command, so definitions can't loop. Names may contain
+  letters, digits, `-` and `_`.
+- **Overriding built-in commands:** a custom command may reuse a built-in
+  name. It then replaces the built-in everywhere, including the keys bound to
+  it: with `"rm": "!trash-put %"`, both `:rm` and `d` move entries to the
+  trash. Inside the definition the name still means the built-in, so
+  `"cp": "cp -t ~/backup"` works. `:builtin NAME …` always runs the original.
+- **Keys:** every key in normal mode runs a command line, and the
+  [default keys](#keys) are just a keymap. Each entry of `keys` binds a key
+  to any command line: a built-in command or [action](#actions), a custom
+  command (`"e": "nvim"`) or a shell command (`"F5": "!make"`). `null`
+  unbinds a key. Key names are a single character (case matters, so `e` and
+  `E` differ), `Space`, `Enter`, `Tab`, `Shift-Tab`, `Esc`, `Backspace`,
+  `Delete`, `Insert`, `Up`, `Down`, `Left`, `Right`, `PageUp`, `PageDown`,
+  `Home`, `End`, `F1`–`F12`, `Ctrl-x` or `Alt-x`. Keys run as shortcuts, so
+  `confirm_shortcuts` applies.
+- `Ctrl-C` always quits and can't be rebound, so a broken keymap can't lock
+  you in. Dialog keys and command-line editing keys are fixed.
+- `mfm --default-config` prints the default keymap as a config file to start
+  from. The help view (`?`) always shows the keys and commands in effect.
 - `~` means your home directory, and other relative paths are relative to the
   directory mfm is started in.
 - Directories given on the command line take precedence.
 - A configured directory that doesn't exist is reported in the status line,
   and the panel opens in the current directory instead.
-- Invalid JSON or an unknown setting stops mfm with an error, so typos don't go
-  unnoticed.
+- Invalid JSON, an unknown setting, a key or custom command that runs an
+  unknown command, or a keymap with no key for `command-mode` stops mfm with
+  an error, so typos don't go unnoticed.
 
 ## Keys
+
+These are the default keys; each one runs a command or [action](#actions),
+and all of them can be changed in the [configuration file](#configuration).
 
 | Key                         | Action                          |
 |-----------------------------|---------------------------------|
@@ -94,7 +112,7 @@ Every setting is optional:
 | `r`                         | Refresh                         |
 | `:`                         | Command mode                    |
 | `?`, `F1`                   | Help                            |
-| `q`, `Ctrl-C`               | Quit (`Ctrl-C` also cancels a running copy) |
+| `q`, `Ctrl-C`               | Quit (`Ctrl-C` also cancels a running copy and can't be rebound) |
 
 The `c`, `m`, `d` and `Delete` shortcuts act on the marked entries, or the
 selected one if nothing is marked, with the other panel's directory as the
@@ -121,8 +139,28 @@ commands and for shortcuts.
 | `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories are deleted recursively; the dialog warns about them |
 | `:!cmd`       | Run a shell command in the active panel's directory, see below |
 | `:!!`          | Repeat the last shell command                                 |
+| `:builtin NAME …` | Run a built-in command even if a custom command overrides it |
 | `:help`, `:h` | Show the help view                                            |
 | `:q`, `:quit`  | Quit                                                          |
+
+### Actions
+
+Actions are the commands behind the default keys. They can be typed like any
+command, and are mostly useful in the `keys` setting:
+
+| Action | Default keys | Does |
+|--------|--------------|------|
+| `cursor-down`, `cursor-up` | `j` `Down`, `k` `Up` | Move the cursor |
+| `page-down`, `page-up` | `PageDown`, `PageUp` | Move by a page |
+| `first`, `last` | `g` `Home`, `G` `End` | First / last entry |
+| `enter` | `l` `Right` `Enter` | Enter the selected directory |
+| `parent` | `h` `Left` `Backspace` | Parent directory |
+| `switch-panel` | `Tab` `Shift-Tab` | Switch the active panel |
+| `toggle-mark` | `Space` | Mark / unmark the entry and move down |
+| `toggle-hidden` | `.` | Show / hide hidden files |
+| `refresh` | `r` | Re-read the directory |
+| `cancel` | `Esc` | Cancel a running copy or move |
+| `command-mode [TEXT]` | `:` | Open the command line, pre-filled with TEXT (`"c": "command-mode cp "` brings back a pre-filling `c`) |
 
 In command mode `←`/`→`, `Home`/`End` (`Ctrl-A`/`Ctrl-E`) move the cursor,
 `Ctrl-W` deletes a word, `Ctrl-U` deletes to the start of the line, `Esc`

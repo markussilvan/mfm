@@ -7,6 +7,8 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::cmdline::{CmdLine, split_args};
+use crate::commands::{self, BUILTIN_PREFIX, Cmd};
+use crate::config;
 use crate::copy::{self, Report};
 use crate::dialog::{Confirm, Dialog, HelpView, Outcome, Pending, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
@@ -81,7 +83,8 @@ impl App {
             confirm_shortcuts: true,
             via_shortcut: false,
             commands: BTreeMap::new(),
-            key_bindings: BTreeMap::new(),
+            key_bindings: config::key_bindings(&config::Config::default())
+                .expect("the default keymap is valid"),
             shell_request: None,
             last_shell: None,
             quit: false,
@@ -238,63 +241,37 @@ impl App {
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
-        // Keys bound in the config file run like shortcuts.
-        if let Some(line) = Key::from_event(&key).and_then(|k| self.key_bindings.get(&k)) {
-            let line = line.clone();
-            return self.shortcut(&line);
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code == KeyCode::Char('c') {
-                // Force quit; a running copy is cancelled on the way out.
-                self.quit = true;
-            }
+        // Ctrl-C always force-quits, whatever the keymap says, so a broken
+        // configuration can't lock you in. A running copy is cancelled.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.quit = true;
             return;
         }
-        match key.code {
-            KeyCode::Char('q') => self.request_quit(),
-            KeyCode::Esc => {
-                if let Some(job) = &mut self.job {
-                    job.cancel();
-                    self.message = Some(Message::Info("Cancelling copy…".into()));
-                }
-            }
-            // Shortcuts run the plain commands: the marked or selected entries
-            // are the source, the other panel's directory the target.
-            KeyCode::Char('c') => self.shortcut("cp"),
-            KeyCode::Char('d') | KeyCode::Delete => self.shortcut("rm"),
-            KeyCode::Char('m') => self.shortcut("mv"),
-            KeyCode::Char(':') => {
-                self.mode = Mode::Command;
-                self.cmdline.clear();
-            }
-            KeyCode::Tab | KeyCode::BackTab => self.active = 1 - self.active,
-            KeyCode::Char('M') => self.open_rename_many("*", ""),
-            KeyCode::Char('?') | KeyCode::F(1) => self.open_help(),
-            _ => self.handle_panel_key(key.code),
+        // Everything else comes from the keymap; bound keys run as shortcuts.
+        if let Some(line) = Key::from_event(&key).and_then(|k| self.key_bindings.get(&k)) {
+            let line = line.clone();
+            self.shortcut(&line);
         }
     }
 
-    /// Keys that act on the active panel.
-    fn handle_panel_key(&mut self, code: KeyCode) {
+    /// The actions that move around in or change the active panel.
+    fn panel_action(&mut self, cmd: Cmd) {
         let panel = self.active_panel_mut();
-        let result = match code {
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => panel.enter(),
-            KeyCode::Backspace | KeyCode::Char('h') | KeyCode::Left => panel.go_parent(),
-            KeyCode::Char('.') => panel.toggle_hidden(),
-            KeyCode::Char('r') => panel.refresh(),
-            KeyCode::Char(' ') => {
-                panel.toggle_mark();
-                Ok(())
-            }
+        let result = match cmd {
+            Cmd::Enter => panel.enter(),
+            Cmd::Parent => panel.go_parent(),
+            Cmd::ToggleHidden => panel.toggle_hidden(),
+            Cmd::Refresh => panel.refresh(),
             _ => {
-                match code {
-                    KeyCode::Char('j') | KeyCode::Down => panel.move_by(1),
-                    KeyCode::Char('k') | KeyCode::Up => panel.move_by(-1),
-                    KeyCode::PageDown => panel.page_down(),
-                    KeyCode::PageUp => panel.page_up(),
-                    KeyCode::Char('g') | KeyCode::Home => panel.home(),
-                    KeyCode::Char('G') | KeyCode::End => panel.end(),
-                    _ => {}
+                match cmd {
+                    Cmd::ToggleMark => panel.toggle_mark(),
+                    Cmd::CursorDown => panel.move_by(1),
+                    Cmd::CursorUp => panel.move_by(-1),
+                    Cmd::PageDown => panel.page_down(),
+                    Cmd::PageUp => panel.page_up(),
+                    Cmd::First => panel.home(),
+                    Cmd::Last => panel.end(),
+                    _ => unreachable!("{cmd:?} is not a panel action"),
                 }
                 Ok(())
             }
@@ -425,12 +402,16 @@ impl App {
 
     /// Execute an ex-style command (without the leading `:`).
     /// Custom commands from the config file are expanded here: `:name args`
-    /// runs the definition with ` args` appended.
+    /// runs the definition with ` args` appended. `:builtin name args` skips
+    /// custom commands, reaching a built-in one even if it's overridden.
     fn execute(&mut self, line: &str) {
         let (cmd, arg) = match line.split_once(char::is_whitespace) {
             Some((cmd, arg)) => (cmd, arg.trim()),
             None => (line, ""),
         };
+        if cmd == BUILTIN_PREFIX {
+            return self.execute_builtin(line[BUILTIN_PREFIX.len()..].trim_start());
+        }
         match self.commands.get(cmd) {
             Some(definition) => {
                 let mut expanded = definition.clone();
@@ -438,7 +419,13 @@ impl App {
                     expanded.push(' ');
                     expanded.push_str(arg);
                 }
-                self.execute_builtin(&expanded);
+                // Definitions run built-ins only; `builtin` is allowed there too.
+                let expanded = expanded.trim_start();
+                let expanded = expanded
+                    .strip_prefix(BUILTIN_PREFIX)
+                    .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    .map_or(expanded, str::trim_start);
+                self.execute_builtin(expanded);
             }
             None => self.execute_builtin(line),
         }
@@ -450,37 +437,44 @@ impl App {
         if let Some(cmd) = line.trim_start().strip_prefix('!') {
             return self.shell(cmd.trim());
         }
-        let (cmd, arg) = match line.split_once(char::is_whitespace) {
-            Some((cmd, arg)) => (cmd, arg.trim()),
+        let (name, raw_arg) = match line.split_once(char::is_whitespace) {
+            Some((name, arg)) => (name, arg),
             None => (line, ""),
         };
-        match cmd {
-            "" => {}
-            "q" | "qa" | "quit" => self.request_quit(),
-            "q!" | "qa!" => self.quit = true,
-            "cd" => {
+        let arg = raw_arg.trim();
+        if name.is_empty() {
+            return;
+        }
+        let Some(builtin) = commands::lookup(name) else {
+            self.message = Some(Message::Error(format!("Not a command: {name}")));
+            return;
+        };
+        match builtin.cmd {
+            Cmd::Quit => self.request_quit(),
+            Cmd::ForceQuit => self.quit = true,
+            Cmd::Cd => {
                 let target = self.resolve_path(arg);
                 if let Err(e) = self.active_panel_mut().change_dir(&target, None) {
                     self.message = Some(Message::Error(format!("cd {}: {e}", target.display())));
                 }
             }
-            "mkdir" | "md" => self.mkdir(arg),
-            "cp" | "copy" => {
+            Cmd::Mkdir => self.mkdir(arg),
+            Cmd::Cp => {
                 if !self.busy()
                     && let Err(e) = self.start_copy(arg)
                 {
                     self.message = Some(Message::Error(format!("cp: {e}")));
                 }
             }
-            "mv" | "move" | "rename" => self.mv(arg),
-            "help" | "h" => self.open_help(),
-            "rename-many" | "mmv" => {
+            Cmd::Mv => self.mv(arg),
+            Cmd::Help => self.open_help(),
+            Cmd::RenameMany => {
                 // `:mmv [MATCH [TEMPLATE]]` – the template may contain spaces.
                 let (pattern, template) = arg.split_once(' ').unwrap_or((arg, ""));
                 let pattern = if pattern.is_empty() { "*" } else { pattern };
                 self.open_rename_many(pattern, template.trim_start());
             }
-            "rm" | "delete" | "del" => {
+            Cmd::Rm => {
                 // Refuse arguments so `:rm foo` can't silently delete the
                 // selection instead of `foo`.
                 if arg.is_empty() {
@@ -491,7 +485,29 @@ impl App {
                     ));
                 }
             }
-            _ => self.message = Some(Message::Error(format!("Not a command: {cmd}"))),
+            Cmd::SwitchPanel => self.active = 1 - self.active,
+            Cmd::Cancel => {
+                if let Some(job) = &mut self.job {
+                    job.cancel();
+                    self.message = Some(Message::Info("Cancelling copy…".into()));
+                }
+            }
+            Cmd::CommandMode => {
+                // The text is used as is, so `command-mode cp ` keeps its space.
+                self.cmdline.set(raw_arg);
+                self.mode = Mode::Command;
+            }
+            Cmd::CursorDown
+            | Cmd::CursorUp
+            | Cmd::PageDown
+            | Cmd::PageUp
+            | Cmd::First
+            | Cmd::Last
+            | Cmd::Enter
+            | Cmd::Parent
+            | Cmd::ToggleMark
+            | Cmd::ToggleHidden
+            | Cmd::Refresh => self.panel_action(builtin.cmd),
         }
     }
 
@@ -854,54 +870,6 @@ impl App {
         self.active_panel().cwd.join(arg)
     }
 }
-
-/// Names of the built-in commands, which custom commands may not reuse. Keep
-/// in sync with `App::execute_builtin`.
-pub const BUILTIN_COMMANDS: &[&str] = &[
-    "q",
-    "qa",
-    "quit",
-    "q!",
-    "qa!",
-    "cd",
-    "mkdir",
-    "md",
-    "cp",
-    "copy",
-    "mv",
-    "move",
-    "rename",
-    "help",
-    "h",
-    "rename-many",
-    "mmv",
-    "rm",
-    "delete",
-    "del",
-];
-
-/// Keys mfm uses in normal mode, which the config file may not rebind. Keep
-/// in sync with `App::handle_normal_key` and `App::handle_panel_key`.
-pub const RESERVED_KEYS: &[Key] = &[
-    Key::Char('q'),
-    Key::Char('c'),
-    Key::Char('d'),
-    Key::Char('m'),
-    Key::Char('M'),
-    Key::Char(':'),
-    Key::Char('?'),
-    Key::Char('h'),
-    Key::Char('j'),
-    Key::Char('k'),
-    Key::Char('l'),
-    Key::Char('g'),
-    Key::Char('G'),
-    Key::Char('r'),
-    Key::Char('.'),
-    Key::Char(' '),
-    Key::F(1),
-    Key::Ctrl('c'),
-];
 
 /// A `:!` command waiting to be run by the event loop.
 #[derive(Debug, PartialEq)]
@@ -1622,6 +1590,63 @@ mod tests {
     }
 
     #[test]
+    fn keymap_can_rebind_and_unbind() {
+        let (_tmp, _src, _dst, mut app) = copy_fixture();
+        select(&mut app, "b.txt");
+        app.key_bindings.insert(Key::Char('j'), "cursor-up".into());
+        app.key_bindings.remove(&Key::Char('d'));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.active_panel().selected().unwrap().name, "a.txt");
+        app.handle_key(key(KeyCode::Char('d'))); // unbound: nothing happens
+        assert!(app.dialog.is_none() && app.message.is_none());
+
+        // Actions can be typed too.
+        type_command(&mut app, "cursor-down");
+        assert_eq!(app.active_panel().selected().unwrap().name, "b.txt");
+
+        // command-mode pre-fills the command line, trailing space included.
+        app.key_bindings
+            .insert(Key::Char('c'), "command-mode cp ".into());
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.mode, Mode::Command);
+        assert_eq!(app.cmdline.text(), "cp ");
+        app.handle_key(key(KeyCode::Esc));
+
+        // Ctrl-C quits even with an empty keymap.
+        app.key_bindings.clear();
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.quit);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn overriding_builtin_commands() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        std::fs::create_dir(src.join("sub")).unwrap();
+        app.active_panel_mut().refresh().unwrap();
+        app.commands.insert("cp".into(), "cp -t sub".into());
+        app.confirm_commands = false;
+        app.confirm_shortcuts = false;
+
+        // `:cp` and the `c` key both use the override, without looping.
+        select(&mut app, "a.txt");
+        type_command(&mut app, "cp");
+        wait_done(&mut app);
+        assert!(src.join("sub/a.txt").exists());
+        select(&mut app, "b.txt");
+        app.handle_key(key(KeyCode::Char('c')));
+        wait_done(&mut app);
+        assert!(src.join("sub/b.txt").exists());
+        assert!(listing(&dst).is_empty());
+
+        // `:builtin cp` reaches the original, copying to the other panel.
+        type_command(&mut app, "builtin cp");
+        wait_done(&mut app);
+        assert_eq!(listing(&dst), ["b.txt"]);
+    }
+
+    #[test]
     fn custom_commands_expand_with_arguments() {
         let (_tmp, src, _dst, mut app) = copy_fixture();
         app.commands = [("nvim", "!nvim %"), ("up", "cd .."), ("again", "nvim")]
@@ -1650,14 +1675,13 @@ mod tests {
     fn bound_keys_run_commands() {
         let (_tmp, src, dst, mut app) = copy_fixture();
         app.commands.insert("nvim".into(), "!nvim %".into());
-        app.key_bindings = [
+        for (k, v) in [
             (Key::Char('e'), "nvim"),
             (Key::F(5), "cp"),
             (Key::Ctrl('u'), "cd .."),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k, v.to_string()))
-        .collect();
+        ] {
+            app.key_bindings.insert(k, v.to_string());
+        }
         select(&mut app, "a.txt");
         app.handle_key(key(KeyCode::Char('e')));
         assert_eq!(app.shell_request.take().unwrap().command, "nvim 'a.txt'");
@@ -1676,57 +1700,6 @@ mod tests {
         // Unbound keys still do their usual thing.
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.active_panel().selected_index(), 1);
-    }
-
-    #[test]
-    fn reserved_keys_are_handled() {
-        // Every reserved key changes some visible state in normal mode.
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join("sub")).unwrap();
-        std::fs::write(tmp.path().join("f"), "").unwrap();
-        let state = |a: &App| {
-            format!(
-                "{:?} {:?} {} {} {:?} {} {} {}",
-                a.mode,
-                a.message,
-                a.dialog.is_some(),
-                a.quit,
-                a.active_panel().cwd,
-                a.active_panel().selected_index(),
-                a.active_panel().show_hidden,
-                a.active_panel().marked_count(),
-            )
-        };
-        for &k in RESERVED_KEYS {
-            let mut app = app_in(&tmp);
-            select(&mut app, "sub"); // a middle entry, so j, k, g and G all move
-            let event = match k {
-                Key::Char(c) => key(KeyCode::Char(c)),
-                Key::F(n) => key(KeyCode::F(n)),
-                Key::Ctrl(c) => KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
-                Key::Alt(c) => KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT),
-            };
-            let before = state(&app);
-            app.handle_key(event);
-            // `r` (refresh) leaves no visible trace.
-            if k != Key::Char('r') {
-                assert_ne!(state(&app), before, "{k}");
-            }
-        }
-    }
-
-    #[test]
-    fn builtin_command_list_is_complete() {
-        // Every listed name is handled by execute_builtin (none is "Not a command").
-        let tmp = tempfile::tempdir().unwrap();
-        for name in BUILTIN_COMMANDS {
-            let mut app = app_in(&tmp);
-            app.execute_builtin(name);
-            assert!(
-                !matches!(&app.message, Some(Message::Error(m)) if m.starts_with("Not a command")),
-                "{name}"
-            );
-        }
     }
 
     #[test]
