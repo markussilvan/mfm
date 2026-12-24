@@ -10,6 +10,7 @@ keywords = ["file-manager", "tui", "terminal", "vim"]
 categories = ["command-line-utilities", "filesystem"]
 repository = "https://github.com/markussilvan/mfm.git"
 homepage = "https://github.com/markussilvan/mfm.git"
+exclude = ["test-data/*"]
 
 [[bin]]
 name = "mfm"
