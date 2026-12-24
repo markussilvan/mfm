@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::cmdline::CmdLine;
+use crate::details::Details;
 use crate::job::JobKind;
 use crate::ops::DeleteTarget;
 use crate::rename::{self, Glob, RenamePlan, Template};
@@ -15,6 +16,8 @@ pub enum Dialog {
     Confirm(Confirm),
     RenameMany(RenameDialog),
     Help(HelpView),
+    /// The `:details` view of the marked/selected entries.
+    Details(DetailsView),
     /// Files that already exist in the copy target (relative to `target`).
     CopyConflicts {
         conflicts: Vec<String>,
@@ -137,6 +140,32 @@ impl HelpView {
     pub fn scroll_by(&mut self, delta: isize) {
         let max = self.len.saturating_sub(self.page);
         self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+    }
+}
+
+/// The details view: read-only rows that scroll like the help view.
+#[derive(Debug)]
+pub struct DetailsView {
+    pub details: Details,
+    pub scroll: HelpView,
+}
+
+impl DetailsView {
+    pub fn new(details: Details) -> Self {
+        let len = details.rows.len();
+        Self {
+            details,
+            scroll: HelpView::new(len),
+        }
+    }
+
+    /// Closes on Esc, Enter, q and i (and whatever closes the help view);
+    /// other keys scroll.
+    pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
+        if key.code == KeyCode::Char('i') {
+            return Outcome::Cancel;
+        }
+        self.scroll.handle_key(key)
     }
 }
 

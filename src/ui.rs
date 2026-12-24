@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table};
 
 use crate::app::{App, Message, Mode, home_dir};
-use crate::dialog::{Confirm, Dialog, FIELD_LABELS, HelpView, Pending, RenameDialog};
+use crate::dialog::{Confirm, DetailsView, Dialog, FIELD_LABELS, HelpView, Pending, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
 use crate::job::CopyJob;
 use crate::ops::DeleteKind;
@@ -40,6 +40,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Some(Dialog::Help(h)) => {
             render_help(frame, h, &app.commands, &app.key_bindings, panels_area)
         }
+        Some(Dialog::Details(d)) => render_details(frame, d, panels_area),
         Some(Dialog::CopyConflicts { conflicts, target }) => {
             render_copy_conflicts(frame, verb, conflicts, target, panels_area)
         }
@@ -269,6 +270,67 @@ fn render_help(
     };
     block =
         block.title_bottom(Line::styled(hint, Style::new().fg(Color::DarkGray)).right_aligned());
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .scroll((h.scroll as u16, 0)),
+        popup,
+    );
+}
+
+/// The `:details` view: labels on the left, values on the right.
+fn render_details(frame: &mut Frame, d: &mut DetailsView, area: Rect) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let label_width = d
+        .details
+        .rows
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<Line> = d
+        .details
+        .rows
+        .iter()
+        .map(|(label, value)| {
+            let value_style = if value == crate::details::NA {
+                dim
+            } else {
+                Style::new()
+            };
+            Line::from(vec![
+                Span::styled(format!("{label:<label_width$}  "), dim),
+                Span::styled(value.clone(), value_style),
+            ])
+        })
+        .collect();
+    let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let title = format!(" Details: {} ", d.details.title);
+    let title_width = Span::raw(&title).width() as u16;
+    let popup = centered(
+        area,
+        (content_width + 4).max(title_width + 4).max(40),
+        lines.len() as u16 + 2,
+    );
+
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACCENT))
+        .title(Line::styled(title, Style::new().fg(ACCENT).bold()).centered())
+        .padding(ratatui::widgets::Padding::horizontal(1));
+    let inner = block.inner(popup);
+    let h = &mut d.scroll;
+    h.page = inner.height as usize;
+    h.len = lines.len();
+    h.scroll_by(0);
+    let hint = if h.scroll + h.page < h.len || h.scroll > 0 {
+        " j/k scroll · q close "
+    } else {
+        " q close "
+    };
+    block = block.title_bottom(Line::styled(hint, dim).right_aligned());
 
     frame.render_widget(Clear, popup);
     frame.render_widget(
@@ -551,6 +613,9 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             }
             Some(Dialog::Help(_)) => {
                 Span::styled(" HELP ", Style::new().fg(Color::Black).bg(ACCENT).bold())
+            }
+            Some(Dialog::Details(_)) => {
+                Span::styled(" DETAILS ", Style::new().fg(Color::Black).bg(ACCENT).bold())
             }
             Some(Dialog::CopyConflicts { .. }) => Span::styled(
                 format!(" {} ", verb.to_uppercase()),

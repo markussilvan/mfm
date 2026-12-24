@@ -10,7 +10,7 @@ use crate::cmdline::{CmdLine, split_args};
 use crate::commands::{self, BUILTIN_PREFIX, Cmd};
 use crate::config;
 use crate::copy::{self, Report};
-use crate::dialog::{Confirm, Dialog, HelpView, Outcome, Pending, RenameDialog};
+use crate::dialog::{Confirm, DetailsView, Dialog, HelpView, Outcome, Pending, RenameDialog};
 use crate::entry::{Entry, EntryKind, format_size};
 use crate::job::{CopyJob, Decision, JobEvent, JobKind};
 use crate::keys::Key;
@@ -226,6 +226,11 @@ impl App {
                     self.open_dialog(Dialog::Help(h));
                 }
             }
+            Dialog::Details(mut d) => {
+                if d.handle_key(key) == Outcome::Continue {
+                    self.open_dialog(Dialog::Details(d));
+                }
+            }
             Dialog::CopyConflicts { conflicts, target } => {
                 let decision = match key.code {
                     KeyCode::Char('o' | 'O') => Decision::Overwrite,
@@ -400,6 +405,24 @@ impl App {
         self.open_dialog(Dialog::Help(HelpView::new(len)));
     }
 
+    /// Show the details of the marked/selected entries; with only `..`
+    /// selected, of the parent directory.
+    fn open_details(&mut self) {
+        let panel = self.active_panel();
+        let mut paths: Vec<PathBuf> = panel.targets().iter().map(|e| e.path.clone()).collect();
+        if paths.is_empty() {
+            match panel.selected() {
+                Some(e) => paths.push(e.path.clone()),
+                None => {
+                    self.message = Some(Message::Info("Nothing to show".into()));
+                    return;
+                }
+            }
+        }
+        let details = crate::details::of_paths(&panel.cwd, &paths);
+        self.open_dialog(Dialog::Details(DetailsView::new(details)));
+    }
+
     /// Execute an ex-style command (without the leading `:`).
     /// Custom commands from the config file are expanded here: `:name args`
     /// runs the definition with ` args` appended. `:builtin name args` skips
@@ -468,6 +491,7 @@ impl App {
             }
             Cmd::Mv => self.mv(arg),
             Cmd::Help => self.open_help(),
+            Cmd::Details => self.open_details(),
             Cmd::RenameMany => {
                 // `:mmv [MATCH [TEMPLATE]]` – the template may contain spaces.
                 let (pattern, template) = arg.split_once(' ').unwrap_or((arg, ""));
@@ -1782,5 +1806,42 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
         assert!(!app.quit);
         assert!(app.cmdline.text().is_empty());
+    }
+
+    #[test]
+    fn details_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "hello").unwrap();
+        std::fs::write(tmp.path().join("b.txt"), "").unwrap();
+        let mut app = App::new(tmp.path(), tmp.path()).unwrap();
+        let details = |app: &App| match &app.dialog {
+            Some(Dialog::Details(d)) => d.details.clone(),
+            other => panic!("no details view: {other:?}"),
+        };
+
+        // `..` is selected first: the parent directory is shown.
+        app.handle_key(key(KeyCode::Char('i')));
+        let parent = tmp.path().parent().unwrap();
+        assert_eq!(details(&app).get("Type"), Some("Directory"));
+        assert_eq!(
+            details(&app).get("Name").unwrap().trim_end_matches('/'),
+            parent.file_name().unwrap().to_str().unwrap()
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.active_panel_mut().select_name("a.txt");
+        type_command(&mut app, "details");
+        assert_eq!(details(&app).title, "a.txt");
+        assert_eq!(details(&app).get("Size"), Some("5 bytes"));
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(app.dialog.is_none());
+
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        type_command(&mut app, "info");
+        assert_eq!(details(&app).get("Name"), Some("2 entries (2 files)"));
+        assert_eq!(details(&app).get("Modified"), Some(crate::details::NA));
     }
 }

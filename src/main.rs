@@ -3,6 +3,7 @@ mod cmdline;
 mod commands;
 mod config;
 mod copy;
+mod details;
 mod dialog;
 mod entry;
 mod help;

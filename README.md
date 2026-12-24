@@ -108,6 +108,7 @@ and all of them can be changed in the [configuration file](#configuration).
 | `d`, `Delete`               | Delete (`:rm`)                  |
 | `Esc`                       | Cancel a running copy           |
 | `M`                         | Rename many (dialog)            |
+| `i`                         | Details of the entries (`:details`) |
 | `.`                         | Toggle hidden files             |
 | `r`                         | Refresh                         |
 | `:`                         | Command mode                    |
@@ -137,6 +138,7 @@ commands and for shortcuts.
 | `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub`. Aliases `:move`, `:rename` |
 | `:mmv [MATCH [TEMPLATE]]` | Open the rename-many dialog, prefilled (alias `:rename-many`) |
 | `:rm`          | Delete the marked entries, or the selected one if none are marked. Non-empty directories are deleted recursively; the dialog warns about them |
+| `:details`     | Show the details of the marked entries, or the selected one (alias `:info`), see below |
 | `:!cmd`       | Run a shell command in the active panel's directory, see below |
 | `:!!`          | Repeat the last shell command                                 |
 | `:builtin NAME …` | Run a built-in command even if a custom command overrides it |
@@ -165,6 +167,22 @@ command, and are mostly useful in the `keys` setting:
 In command mode `←`/`→`, `Home`/`End` (`Ctrl-A`/`Ctrl-E`) move the cursor,
 `Ctrl-W` deletes a word, `Ctrl-U` deletes to the start of the line, `Esc`
 cancels, and `Backspace` on an empty line returns to normal mode.
+
+### Details
+
+`:details` (`i`) shows the properties of the marked entries, or of the selected
+one if none are marked (with `..` selected, of the parent directory): name,
+location, type, link target, size (also in exact bytes), the number of entries
+in a directory, permissions (`-rw-r--r-- (0644)`), owner and group, the
+created, modified, accessed and metadata-changed times, and the inode and
+hard-link count.
+
+Fields that don't apply show **N/A**: a directory has no size (its direct
+entries are counted instead; nothing is computed recursively), and with several
+entries marked the view shows how many files and directories they are, their
+total size if they're all files, and N/A for the rest. "unavailable" means the
+file system doesn't record the field, for example the creation time on some
+file systems. `Esc`, `Enter`, `q` or `i` closes the view.
 
 ### Shell commands
 
