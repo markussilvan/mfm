@@ -1,5 +1,6 @@
 //! Modal dialogs shown over the panels.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -28,12 +29,14 @@ pub enum Dialog {
 /// What a confirmed command does.
 #[derive(Debug)]
 pub enum Pending {
-    /// Copy or move `sources` from `source_dir` into `target`.
+    /// Copy or move `sources` from `source_dir` into `target`, or copy the
+    /// one source to `target/new_name`.
     Job {
         kind: JobKind,
         sources: Vec<PathBuf>,
         source_dir: PathBuf,
         target: PathBuf,
+        new_name: Option<OsString>,
     },
     Delete(Vec<DeleteTarget>),
     /// `:mv <new_name>`: rename the entry `name` at `from` to `to`.

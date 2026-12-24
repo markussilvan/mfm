@@ -535,23 +535,25 @@ impl App {
         }
     }
 
-    /// `:cp [PATTERN…] [-t TARGET]` – copy in the background. Sources are the
-    /// marked entries (filtered by the patterns, if any), otherwise the entries
-    /// matching the patterns, otherwise the entry under the cursor. The target
-    /// defaults to the other panel's directory.
+    /// `:cp [PATTERN…] [TARGET]` or `:cp [PATTERN…] -t DIR` – copy in the
+    /// background. Sources are the marked entries (filtered by the patterns,
+    /// if any), otherwise the entries matching the patterns, otherwise the
+    /// entry under the cursor. Like the shell's `cp`, the last argument is the
+    /// target: an existing directory to copy into, or a new name for a single
+    /// entry. Without one, the entries go to the other panel's directory.
     fn start_copy(&mut self, arg: &str) -> std::result::Result<(), String> {
         let mut patterns = Vec::new();
-        let mut target = None;
+        let mut target_dir = None;
         let mut options = true;
         let mut args = split_args(arg)?.into_iter();
         while let Some(a) = args.next() {
             match a.as_str() {
                 "-t" if options => {
-                    if target.is_some() {
+                    if target_dir.is_some() {
                         return Err("-t given twice".into());
                     }
                     let t = args.next().filter(|t| !t.is_empty());
-                    target = Some(t.ok_or("-t needs a target directory")?);
+                    target_dir = Some(t.ok_or("-t needs a target directory")?);
                 }
                 "--" if options => options = false,
                 s if options && s.starts_with('-') && s.len() > 1 => {
@@ -562,6 +564,11 @@ impl App {
                 _ => patterns.push(a),
             }
         }
+        // Without -t, the last argument is the target.
+        let target_arg = match target_dir {
+            Some(dir) => Some((dir, true)),
+            None => patterns.pop().map(|t| (t, false)),
+        };
         let globs = patterns
             .iter()
             .map(|p| Glob::new(p))
@@ -592,13 +599,37 @@ impl App {
             });
         }
 
-        let target = match target {
-            Some(t) => self.resolve_path(&t),
-            None => self.panels[1 - self.active].cwd.clone(),
+        let (target, new_name) = match target_arg {
+            None => (self.panels[1 - self.active].cwd.clone(), None),
+            Some((t, dir_only)) => {
+                let path = self.resolve_path(&t);
+                if path.is_dir() || dir_only {
+                    (path, None)
+                } else if t.ends_with('/') {
+                    return Err(format!("{t}: no such directory"));
+                } else if t.contains(['*', '?', '[']) {
+                    // A lone pattern (`:cp *.txt`) is not a new name.
+                    return Err(format!(
+                        "{t}: no such directory (the last argument is the target: :cp PATTERN… DIR)"
+                    ));
+                } else if let [src] = sources.as_slice() {
+                    copy::check_copy_to(src, &path)?;
+                    let name = path.file_name().map(|n| n.to_os_string());
+                    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                    let parent = std::fs::canonicalize(&parent).map_err(|e| e.to_string())?;
+                    self.confirm_job(JobKind::Copy, sources, parent, name);
+                    return Ok(());
+                } else {
+                    return Err(format!(
+                        "{t} is not a directory (needed to copy {} entries)",
+                        sources.len()
+                    ));
+                }
+            }
         };
         copy::check_sources(&sources, &target)?;
         let target = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
-        self.confirm_job(JobKind::Copy, sources, target);
+        self.confirm_job(JobKind::Copy, sources, target, new_name);
         Ok(())
     }
 
@@ -625,7 +656,7 @@ impl App {
             Message::Info(format!(
                 "{done} {files} ({}) to {}{skipped}",
                 format_size(report.bytes),
-                ui::display_path(&job.target)
+                ui::display_path(&job.destination())
             ))
         } else {
             let shown: Vec<&str> = report.errors.iter().take(3).map(String::as_str).collect();
@@ -689,7 +720,7 @@ impl App {
         }
         let target = self.panels[1 - self.active].cwd.clone();
         copy::check_sources(&sources, &target)?;
-        self.confirm_job(JobKind::Move, sources, target);
+        self.confirm_job(JobKind::Move, sources, target, None);
         Ok(())
     }
 
@@ -784,13 +815,20 @@ impl App {
     }
 
     /// Ask before copying or moving `sources` (from the active panel) to `target`.
-    fn confirm_job(&mut self, kind: JobKind, sources: Vec<PathBuf>, target: PathBuf) {
+    fn confirm_job(
+        &mut self,
+        kind: JobKind,
+        sources: Vec<PathBuf>,
+        target: PathBuf,
+        new_name: Option<std::ffi::OsString>,
+    ) {
         let names = names_of(&sources);
         let pending = Pending::Job {
             kind,
             sources,
             source_dir: self.active_panel().cwd.clone(),
             target,
+            new_name,
         };
         self.confirm(pending, names);
     }
@@ -803,7 +841,8 @@ impl App {
                 sources,
                 source_dir,
                 target,
-            } => self.job = Some(CopyJob::start(kind, sources, source_dir, target)),
+                new_name,
+            } => self.job = Some(CopyJob::start(kind, sources, source_dir, target, new_name)),
             Pending::Delete(targets) => self.delete(&targets),
             Pending::Rename {
                 from,
@@ -1357,22 +1396,75 @@ mod tests {
             app.handle_key(key(KeyCode::Char(' ')));
         }
         // With marks, the pattern filters the marked set.
-        run_command(&mut app, "copy *.txt");
+        run_command(&mut app, "copy *.txt ../dst");
         wait_done(&mut app);
         assert_eq!(listing(&dst), ["a.txt"]);
         assert_eq!(app.active_panel().marked_count(), 0); // cleared on success
 
         // Without marks, the pattern picks from the whole listing.
-        run_command(&mut app, "cp *.txt *.log");
+        run_command(&mut app, "cp *.txt *.log ../dst");
         wait_for(&mut app, |a| a.dialog.is_some()); // a.txt exists now
         app.handle_key(key(KeyCode::Char('s')));
         wait_done(&mut app);
         assert_eq!(listing(&dst), ["a.txt", "b.txt", "c.log"]);
         assert!(matches!(&app.message, Some(Message::Info(m)) if m.contains("1 skipped")));
 
-        run_command(&mut app, "cp *.zip");
-        assert!(app.job.is_none());
-        assert!(matches!(app.message, Some(Message::Error(_))));
+        for bad in ["cp *.zip ../dst", "cp *.txt"] {
+            run_command(&mut app, bad);
+            assert!(app.job.is_none(), "{bad}");
+            assert!(matches!(app.message, Some(Message::Error(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cp_single_argument_is_the_target() {
+        let (_tmp, src, dst, mut app) = copy_fixture();
+        select(&mut app, "a.txt");
+
+        // An existing directory: copy into it.
+        run_command(&mut app, "cp dir");
+        wait_done(&mut app);
+        assert!(src.join("dir/a.txt").exists());
+        run_command(&mut app, "cp ../dst");
+        wait_done(&mut app);
+        assert_eq!(listing(&dst), ["a.txt"]);
+
+        // Anything else: a new name for the selected entry.
+        select(&mut app, "a.txt");
+        run_command(&mut app, "cp a.bak");
+        wait_done(&mut app);
+        assert_eq!(std::fs::read_to_string(src.join("a.bak")).unwrap(), "a.txt");
+        assert!(matches!(&app.message, Some(Message::Info(m)) if m.contains("a.bak")));
+        select(&mut app, "dir");
+        run_command(&mut app, "cp ../dst/dir2");
+        wait_done(&mut app);
+        assert!(dst.join("dir2/inner.txt").exists());
+
+        // A taken name asks before overwriting.
+        select(&mut app, "a.txt");
+        run_command(&mut app, "cp b.txt");
+        wait_for(&mut app, |a| a.dialog.is_some());
+        app.handle_key(key(KeyCode::Char('o')));
+        wait_done(&mut app);
+        assert_eq!(std::fs::read_to_string(src.join("b.txt")).unwrap(), "a.txt");
+
+        for bad in ["cp a.txt", "cp missing/", "cp nowhere/x", "cp a*"] {
+            select(&mut app, "a.txt");
+            type_command(&mut app, bad);
+            assert!(app.dialog.is_none() && app.job.is_none(), "{bad}");
+            assert!(matches!(app.message, Some(Message::Error(_))), "{bad}");
+        }
+        select(&mut app, "dir");
+        type_command(&mut app, "cp dir/sub");
+        assert!(matches!(&app.message, Some(Message::Error(m)) if m.contains("into itself")));
+
+        // Several entries need a directory.
+        for n in ["a.txt", "c.log"] {
+            select(&mut app, n);
+            app.handle_key(key(KeyCode::Char(' ')));
+        }
+        type_command(&mut app, "cp new");
+        assert!(matches!(&app.message, Some(Message::Error(m)) if m.contains("not a directory")));
     }
 
     #[test]
@@ -1403,7 +1495,7 @@ mod tests {
         // `--` allows patterns that start with a dash.
         std::fs::write(src.join("-odd"), "").unwrap();
         app.panels[0].refresh().unwrap();
-        run_command(&mut app, "cp -- -odd");
+        run_command(&mut app, "cp -- -odd ../dst");
         wait_done(&mut app);
         assert!(dst.join("-odd").exists());
     }
@@ -1523,7 +1615,8 @@ mod tests {
         select(&mut app, "a.txt");
         for (cmd, title) in [
             ("cp", "Copy"),
-            ("copy *.log", "Copy"),
+            ("copy *.log ../dst", "Copy"),
+            ("cp a.bak", "Copy"),
             ("mv", "Move"),
             ("mv z.txt", "Rename"),
             ("move", "Move"),

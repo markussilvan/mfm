@@ -94,6 +94,43 @@ pub fn check_sources(sources: &[PathBuf], target_dir: &Path) -> Result<(), Strin
     Ok(())
 }
 
+/// For `:cp NEWNAME`: refuse copying `src` onto itself or a directory into
+/// itself, and check that the new name's directory exists.
+pub fn check_copy_to(src: &Path, dst: &Path) -> Result<(), String> {
+    let name = display_name(src);
+    let parent = dst.parent().unwrap_or(Path::new("/"));
+    let parent = fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    if !parent.is_dir() {
+        return Err(format!("{} is not a directory", parent.display()));
+    }
+    let dst = match dst.file_name() {
+        Some(file) => parent.join(file),
+        None => return Err(format!("{}: no file name", dst.display())),
+    };
+    let src_parent = src
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .unwrap_or_default();
+    if src.file_name().map(|n| src_parent.join(n)).as_ref() == Some(&dst) {
+        return Err(format!("Cannot copy {name} onto itself"));
+    }
+    let is_dir = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
+    if is_dir
+        && let Ok(src) = fs::canonicalize(src)
+        && dst.starts_with(&src)
+    {
+        return Err(format!("Cannot copy {name} into itself"));
+    }
+    Ok(())
+}
+
+/// Plan the copy of `src` (without following symlinks) to the path `dst`.
+pub fn scan_to(src: &Path, dst: &Path) -> CopyPlan {
+    let mut plan = CopyPlan::default();
+    scan_one(&mut plan, src, dst);
+    plan
+}
+
 /// Walk the sources (without following symlinks) and plan the copy into `target_dir`.
 pub fn scan(sources: &[PathBuf], target_dir: &Path) -> CopyPlan {
     let mut plan = CopyPlan::default();

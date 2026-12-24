@@ -65,8 +65,17 @@ fn render_confirm(frame: &mut Frame, c: &Confirm, source_dir: &Path, area: Rect)
     let warn = Style::new().fg(Color::Red).bold();
     let label = Style::new().fg(Color::DarkGray);
     let (color, target, recursive) = match &c.pending {
-        Pending::Job { target, .. } => (ACCENT, Some(target.as_path()), Vec::new()),
-        Pending::Rename { to, .. } => (ACCENT, Some(to.as_path()), Vec::new()),
+        Pending::Job {
+            target, new_name, ..
+        } => (
+            ACCENT,
+            Some(match new_name {
+                Some(name) => target.join(name),
+                None => target.clone(),
+            }),
+            Vec::new(),
+        ),
+        Pending::Rename { to, .. } => (ACCENT, Some(to.clone()), Vec::new()),
         Pending::Delete(targets) => (
             Color::Red,
             None,
@@ -113,7 +122,7 @@ fn render_confirm(frame: &mut Frame, c: &Confirm, source_dir: &Path, area: Rect)
     if let Some(target) = target {
         lines.push(Line::from(vec![
             Span::styled("to   ", label),
-            Span::raw(display_path(target)),
+            Span::raw(display_path(&target)),
         ]));
     }
     if recursive.contains(&true) {

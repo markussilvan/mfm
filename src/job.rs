@@ -1,7 +1,8 @@
 //! Background copy job: runs the copy engine on a worker thread and talks to
 //! the UI through channels.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -56,6 +57,9 @@ pub struct CopyJob {
     /// True while the worker waits for a conflict decision.
     pub awaiting_decision: bool,
     pub target: PathBuf,
+    /// For a copy of one entry under a new name (`:cp NEWNAME`): that name,
+    /// in `target`.
+    pub new_name: Option<OsString>,
     /// Directory the sources were copied from (to clear marks when done).
     pub source_dir: PathBuf,
 }
@@ -66,17 +70,20 @@ impl CopyJob {
         sources: Vec<PathBuf>,
         source_dir: PathBuf,
         target: PathBuf,
+        new_name: Option<OsString>,
     ) -> Self {
         let (event_tx, events) = mpsc::channel();
         let (decisions, decision_rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let worker_target = target.clone();
+        let worker_name = new_name.clone();
         thread::spawn(move || {
             let report = run(
                 kind,
                 &sources,
                 &worker_target,
+                worker_name.as_deref(),
                 &worker_cancel,
                 &event_tx,
                 &decision_rx,
@@ -92,7 +99,16 @@ impl CopyJob {
             progress: None,
             awaiting_decision: false,
             target,
+            new_name,
             source_dir,
+        }
+    }
+
+    /// Where the copy goes: the target directory, or the new name in it.
+    pub fn destination(&self) -> PathBuf {
+        match &self.new_name {
+            Some(name) => self.target.join(name),
+            None => self.target.clone(),
         }
     }
 
@@ -138,12 +154,16 @@ impl CopyJob {
 fn run(
     kind: JobKind,
     sources: &[PathBuf],
-    target: &std::path::Path,
+    target: &Path,
+    new_name: Option<&std::ffi::OsStr>,
     cancel: &AtomicBool,
     events: &Sender<JobEvent>,
     decisions: &Receiver<Decision>,
 ) -> Report {
-    let plan = copy::scan(sources, target);
+    let plan = match (new_name, sources) {
+        (Some(name), [src]) => copy::scan_to(src, &target.join(name)),
+        _ => copy::scan(sources, target),
+    };
     let _ = events.send(JobEvent::Scanned {
         conflicts: plan.conflicts.clone(),
     });
@@ -207,18 +227,36 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
         fs::write(src.join("f"), "new").unwrap();
 
-        let mut job = CopyJob::start(JobKind::Copy, vec![src.join("f")], src.clone(), dst.clone());
+        let mut job = CopyJob::start(
+            JobKind::Copy,
+            vec![src.join("f")],
+            src.clone(),
+            dst.clone(),
+            None,
+        );
         let report = finish(&mut job, Decision::Cancel);
         assert_eq!(report.files, 1);
         assert!(job.progress.is_some());
 
         fs::write(dst.join("f"), "old").unwrap();
-        let mut job = CopyJob::start(JobKind::Copy, vec![src.join("f")], src.clone(), dst.clone());
+        let mut job = CopyJob::start(
+            JobKind::Copy,
+            vec![src.join("f")],
+            src.clone(),
+            dst.clone(),
+            None,
+        );
         let report = finish(&mut job, Decision::Cancel);
         assert!(report.cancelled);
         assert_eq!(fs::read_to_string(dst.join("f")).unwrap(), "old");
 
-        let mut job = CopyJob::start(JobKind::Copy, vec![src.join("f")], src.clone(), dst.clone());
+        let mut job = CopyJob::start(
+            JobKind::Copy,
+            vec![src.join("f")],
+            src.clone(),
+            dst.clone(),
+            None,
+        );
         let report = finish(&mut job, Decision::Overwrite);
         assert_eq!(report.files, 1);
         assert_eq!(fs::read_to_string(dst.join("f")).unwrap(), "new");

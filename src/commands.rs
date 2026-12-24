@@ -89,8 +89,8 @@ pub const BUILTINS: &[Builtin] = &[
     b(
         Cmd::Cp,
         &["cp", "copy"],
-        "[PATTERN…] [-t DIR]",
-        "Copy marked/selected (or matching) entries to the other panel or DIR",
+        "[PATTERN…] [TARGET] | [PATTERN…] -t DIR",
+        "Copy marked/selected (or matching) entries to the other panel, or to TARGET: a directory, or a new name for one entry",
         Command,
     ),
     b(

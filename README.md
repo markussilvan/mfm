@@ -132,7 +132,7 @@ commands and for shortcuts.
 | Command        | Action                                                        |
 |----------------|---------------------------------------------------------------|
 | `:cd [path]`   | Change the active panel's directory (`~` and relative paths ok) |
-| `:cp [PATTERN…] [-t DIR]` | Copy entries (alias `:copy`), see below                  |
+| `:cp [PATTERN…] [TARGET]` | Copy entries to the other panel, or to TARGET (a directory, or a new name for one entry); alias `:copy`, see below |
 | `:mkdir <name>` | Create a directory in the active panel's directory          |
 | `:mv`          | Move the marked entries, or the selected one, to the other panel's directory (in the background like `:cp`, same conflict dialog). Alias `:move` |
 | `:mv <name>`   | Rename the marked entry, or the selected one if none is marked. Never overwrites; `sub/name` moves it into `sub`. Aliases `:move`, `:rename` |
@@ -202,16 +202,30 @@ reloads both panels.
 
 ### Copying
 
-`:cp [PATTERN…] [-t DIR]` (or `:copy`; `c` runs plain `:cp`) copies in the
-background while you keep browsing:
+`:cp [PATTERN…] [TARGET]` or `:cp [PATTERN…] -t DIR` (or `:copy`; `c` runs
+plain `:cp`) copies in the background while you keep browsing. Like the shell's
+`cp`, the last argument is the target:
+
+| Command | Copies |
+|---------|--------|
+| `:cp` | the marked/selected entries to the other panel |
+| `:cp ~/backup` | them into `~/backup` (an existing directory) |
+| `:cp notes.bak` | the selected entry as `notes.bak` (a new name; works for directories too) |
+| `:cp *.txt *.md ~/docs` | the matching entries into `~/docs` |
+| `:cp *.txt -t ~/docs` | the same, with an explicit target directory |
+
 
 - **What:** the marked entries, or the entry under the cursor if nothing is
   marked. Patterns (`*.txt`, `file?.log`, same globs as `:mmv`) pick matching
   entries from the active panel; if entries are marked, they filter the marked
-  set. Quote names with spaces: `:cp "my file*.txt"`. Use `--` before a pattern
-  that starts with `-`.
-- **Where:** the other panel's directory, or `-t DIR` (relative to the active
-  panel, `~` works). It must be an existing directory.
+  set. Patterns always need a target (`:cp *.txt` alone is refused rather than
+  creating a file called `*.txt`). Quote names with spaces:
+  `:cp "my file*.txt" ~/x`. Use `--` before a name that starts with `-`.
+- **Where:** the other panel's directory, the TARGET, or `-t DIR` (relative to
+  the active panel, `~` works). A TARGET that is an existing directory is
+  copied into; anything else is a new name, which needs exactly one source and
+  an existing parent directory (`-t` always needs a directory). If the new name
+  is taken, the conflict dialog below asks first.
 - Directories are copied recursively and merged into existing ones; symlinks are
   copied as links; permissions and modification times are kept.
 - If files already exist in the target, a dialog lists them first:
