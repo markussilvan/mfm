@@ -1,7 +1,15 @@
 [package]
-name = "mapes-file-manager"
+name = "modal-file-manager"
 version = "0.2.0"
 edition = "2024"
+description = "mfm, a modal, two-panel terminal file manager"
+license = "MIT"
+readme = "README.md"
+authors = ["Markus Silván <msilvan@iki.fi>"]
+keywords = ["file-manager", "tui", "terminal", "vim"]
+categories = ["command-line-utilities", "filesystem"]
+repository = "https://github.com/markussilvan/mfm.git"
+homepage = "https://github.com/markussilvan/mfm.git"
 
 [[bin]]
 name = "mfm"

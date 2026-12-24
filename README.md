@@ -1,7 +1,17 @@
 # mfm
 
-Mape's File Manager — a two-panel terminal file manager in the spirit of
-Midnight Commander, written in Rust with [Ratatui](https://ratatui.rs).
+mfm, the Modal File Manager — a two-panel terminal file manager in the spirit
+of Midnight Commander, with Vim-like modes, written in Rust with
+[Ratatui](https://ratatui.rs).
+
+## Installation
+
+The crate is called `modal-file-manager`; the program it installs is `mfm`:
+
+```
+cargo install --path .              # from a Git clone
+cargo install modal-file-manager    # from crates.io
+```
 
 ## Usage
 
